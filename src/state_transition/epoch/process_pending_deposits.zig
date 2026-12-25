@@ -17,6 +17,7 @@ const getEffectiveBalanceLimit = @import("../utils/validator.zig").getEffectiveB
 const increaseBalance = @import("../utils/balance.zig").increaseBalance;
 const computeStartSlotAtEpoch = @import("../utils/epoch.zig").computeStartSlotAtEpoch;
 const izar = @import("../utils/izar.zig");
+const addIzarValidatorToRegistry = @import("../block/process_deposit.zig").addIzarValidatorToRegistry;
 const ForkTypes = @import("fork_types").ForkTypes;
 const PendingDeposit = types.electra.PendingDeposit.Type;
 const c = @import("constants");
@@ -34,8 +35,7 @@ pub fn processPendingDeposits(
     cache: *EpochTransitionCache,
     diag: ?*Diagnostics,
 ) !void {
-    // The upgrade applies every pending deposit, and none is added after it
-    if (comptime fork.gte(.izar)) return;
+    if (comptime fork.gte(.izar)) return processLateRegistrations(io, epoch_cache, state, cache);
     const next_epoch = epoch_cache.epoch + 1;
     const deposit_balance_to_consume = try state.depositBalanceToConsume();
     const churn_limit = if (comptime fork.gte(.gloas)) getActivationBalanceChurnLimit(epoch_cache) else getActivationExitChurnLimit(epoch_cache);
@@ -196,6 +196,23 @@ fn applyPendingDeposit(
             try Diagnostics.fail(diag, error.UnexpectedNullValidatorIndex, "pubkey=0x{x} deposit_slot={d}", .{ pubkey, deposit.slot });
         }
     }
+}
+
+/// From Izar the queue only holds late registrations, whose keys were unused when they were requested. Each creates a
+/// validator, without churn.
+fn processLateRegistrations(io: std.Io, epoch_cache: *EpochCache, state: *BeaconState(.izar), cache: *EpochTransitionCache) !void {
+    const finalized_slot = computeStartSlotAtEpoch(try state.finalizedEpoch());
+    var pending_deposits = try state.pendingDeposits();
+    var pending_deposits_it = pending_deposits.iteratorReadonly(0);
+    const limit = @min(try pending_deposits.length(), preset.MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR);
+    var applied: usize = 0;
+    while (applied < limit) : (applied += 1) {
+        const deposit = (try pending_deposits_it.nextValue()).?;
+        if (deposit.slot > finalized_slot) break;
+        cache.appendEffectiveBalanceLimit(try addIzarValidatorToRegistry(io, epoch_cache, state, &deposit));
+        if (cache.balances) |*balances| balances.appendAssumeCapacity(deposit.amount);
+    }
+    if (applied > 0) try state.setPendingDeposits(try pending_deposits.sliceFrom(applied));
 }
 
 const SignatureChecks = struct {

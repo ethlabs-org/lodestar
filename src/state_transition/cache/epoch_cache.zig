@@ -1171,7 +1171,7 @@ pub const EpochCache = struct {
             if (index < old.capacity) {
                 // Fast path: allow `self.effective_balance_increments` to grow
                 // in-place while this is the only reference.
-                // Avoids up to `preset.MAX_PENDING_DEPOSITS_PER_EPOCH`
+                // Avoids up to `preset.MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR`
                 // full-array copies of `effective_balance_increments`
                 // (which is a function of validator count) every epoch.
                 //

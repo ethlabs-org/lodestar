@@ -240,6 +240,32 @@ pub fn getIzarValidatorFromDeposit(
     };
 }
 
+/// Creates the validator of a late registration, whose pending deposit carries the VRF root in place of a signature.
+/// Returns its effective balance limit
+pub fn addIzarValidatorToRegistry(
+    io: std.Io,
+    epoch_cache: *EpochCache,
+    state: *BeaconState(.izar),
+    deposit: *const types.electra.PendingDeposit.Type,
+) !u64 {
+    const validator = getIzarValidatorFromDeposit(deposit.pubkey[8..48].*, deposit.signature[0..40].*, &deposit.withdrawal_credentials, deposit.amount);
+    var validators = try state.validators();
+    const validator_index = try validators.length();
+    try validators.pushValue(&validator);
+    try epoch_cache.effectiveBalanceIncrementsAppend(validator_index, validator.effective_balance);
+    try epoch_cache.pubkey_cache.addXmssPubkey(io, validator.pubkey, validator_index);
+
+    var inactivity_scores = try state.inactivityScores();
+    try inactivity_scores.push(0);
+    var previous_epoch_participation = try state.previousEpochParticipation();
+    try previous_epoch_participation.push(0);
+    var current_epoch_participation = try state.currentEpochParticipation();
+    try current_epoch_participation.push(0);
+    var balances = try state.balances();
+    try balances.push(deposit.amount);
+    return validator.max_effective_balance;
+}
+
 /// refer to https://github.com/ethereum/consensus-specs/blob/v1.5.0/specs/electra/beacon-chain.md#new-is_valid_deposit_signature
 pub fn validateDepositSignature(
     config: *const BeaconConfig,

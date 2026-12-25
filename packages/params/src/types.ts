@@ -125,4 +125,5 @@ export type BeaconPreset = {
   MAX_ATTESTER_SLASHINGS_IZAR: number;
   MAX_EFFECTIVE_BALANCE_IZAR: number;
   PTC_SIZE_IZAR: number;
+  MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR: number;
 };

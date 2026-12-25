@@ -16,6 +16,7 @@ const processBuilderDepositRequest = @import("./process_builder_deposit_request.
 const processBuilderExitRequest = @import("./process_builder_exit_request.zig").processBuilderExitRequestWithIndex;
 const validator_pq = @import("./process_validator_pq_registration_request.zig");
 const processValidatorPqRegistrationRequest = validator_pq.processValidatorPqRegistrationRequest;
+const processLateRegistrationRequests = validator_pq.processLateRegistrationRequests;
 const processBuilderPqRegistrationRequest = @import("./process_builder_pq_registration_request.zig").processBuilderPqRegistrationRequest;
 const computeEpochAtSlot = @import("../utils/epoch.zig").computeEpochAtSlot;
 const IndexedBuilderState = @import("indexed_builder_state.zig").IndexedBuilderState;
@@ -199,8 +200,10 @@ pub fn applyParentExecutionPayload(
         }
     }
 
-    // The Izar upgrade consumes the registrations, requests after it are ignored
-    if (comptime fork == .heze) {
+    if (comptime fork.gte(.izar)) {
+        errdefer Diagnostics.fallback(diag, "operation=validator_pq_registrations parent_slot={d}", .{parent_slot});
+        try processLateRegistrationRequests(allocator, io, epoch_cache, state, requests.validator_pq_registrations.items);
+    } else if (comptime fork == .heze) {
         for (requests.validator_pq_registrations.items, 0..) |*request, i| {
             errdefer Diagnostics.fallback(diag, "operation=validator_pq_registrations index={d} parent_slot={d}", .{ i, parent_slot });
             try processValidatorPqRegistrationRequest(fork, io, epoch_cache, state, pq_registration_positions, request);

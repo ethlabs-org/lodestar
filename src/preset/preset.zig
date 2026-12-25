@@ -96,6 +96,7 @@ const PresetMainnet = struct {
     pub const MAX_ATTESTER_SLASHINGS_IZAR = 64;
     pub const MAX_EFFECTIVE_BALANCE_IZAR = 8192000000000;
     pub const PTC_SIZE_IZAR = 32;
+    pub const MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR = 128;
 };
 
 const PresetMinimal = struct {
@@ -188,6 +189,7 @@ const PresetMinimal = struct {
     pub const MAX_ATTESTER_SLASHINGS_IZAR = 32;
     pub const MAX_EFFECTIVE_BALANCE_IZAR = 8192000000000;
     pub const PTC_SIZE_IZAR = 8;
+    pub const MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR = 32;
 };
 
 const PresetGnosis = struct {
@@ -280,6 +282,7 @@ const PresetGnosis = struct {
     pub const MAX_ATTESTER_SLASHINGS_IZAR = PresetMainnet.MAX_ATTESTER_SLASHINGS_IZAR;
     pub const MAX_EFFECTIVE_BALANCE_IZAR = PresetMainnet.MAX_EFFECTIVE_BALANCE_IZAR;
     pub const PTC_SIZE_IZAR = PresetMainnet.PTC_SIZE_IZAR;
+    pub const MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR = PresetMainnet.MAX_PENDING_DEPOSITS_PER_EPOCH_IZAR;
 };
 
 const preset_str = @import("build_options").preset;
