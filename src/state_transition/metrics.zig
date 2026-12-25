@@ -73,7 +73,7 @@ pub const ProcessOperationsStepKind = enum {
 pub const IzarUpgradeStepKind = enum {
     validators,
     builders,
-    pending_deposits,
+    pending_partial_withdrawals,
     pubkeys,
     epoch_cache,
     proposer_lookahead,

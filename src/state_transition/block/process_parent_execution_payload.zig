@@ -10,7 +10,6 @@ const EpochCache = @import("../cache/epoch_cache.zig").EpochCache;
 const PqRegistrationPositionsCache = @import("../cache/pq_registration_cache.zig").PqRegistrationPositionsCache;
 const preset = @import("preset").preset;
 const processDepositRequest = @import("./process_deposit_request.zig").processDepositRequest;
-const processDepositRequestIzar = @import("./process_deposit_request.zig").processDepositRequestIzar;
 const processWithdrawalRequest = @import("./process_withdrawal_request.zig").processWithdrawalRequest;
 const processConsolidationRequest = @import("./process_consolidation_request.zig").processConsolidationRequest;
 const processBuilderDepositRequest = @import("./process_builder_deposit_request.zig").processBuilderDepositRequestWithIndex;
@@ -158,9 +157,12 @@ pub fn applyParentExecutionPayload(
         try state.inner.set("builder_pending_withdrawals", builder_pending_withdrawals);
     }
 
-    for (requests.deposits.items, 0..) |*deposit, i| {
-        errdefer Diagnostics.fallback(diag, "operation=deposits index={d} parent_slot={d}", .{ i, parent_slot });
-        if (comptime fork.gte(.izar)) try processDepositRequestIzar(state, deposit) else try processDepositRequest(fork, state, deposit);
+    // Izar credits no deposit, including those of a full parent from before the upgrade
+    if (comptime fork.lt(.izar)) {
+        for (requests.deposits.items, 0..) |*deposit, i| {
+            errdefer Diagnostics.fallback(diag, "operation=deposits index={d} parent_slot={d}", .{ i, parent_slot });
+            try processDepositRequest(fork, state, deposit);
+        }
     }
 
     for (requests.withdrawals.items, 0..) |*withdrawal, i| {
@@ -177,7 +179,8 @@ pub fn applyParentExecutionPayload(
         requests.builder_pq_registrations.items.len > 0
     else
         false;
-    var indexed_builder: ?IndexedBuilderState(fork) = if (requests.builder_deposits.items.len > 0 or
+    const builder_deposits = if (comptime fork.lt(.izar)) requests.builder_deposits.items else &.{};
+    var indexed_builder: ?IndexedBuilderState(fork) = if (builder_deposits.len > 0 or
         requests.builder_exits.items.len > 0 or
         has_builder_pq_registrations)
         try IndexedBuilderState(fork).init(allocator, io, state)
@@ -186,7 +189,7 @@ pub fn applyParentExecutionPayload(
     defer if (indexed_builder) |*indexed| indexed.deinit();
 
     if (indexed_builder) |*indexed| {
-        for (requests.builder_deposits.items, 0..) |*request, i| {
+        for (builder_deposits, 0..) |*request, i| {
             errdefer Diagnostics.fallback(diag, "operation=builder_deposits index={d} parent_slot={d}", .{ i, parent_slot });
             try processBuilderDepositRequest(fork, config, state, request, indexed);
         }

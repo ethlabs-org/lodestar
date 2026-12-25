@@ -52,10 +52,9 @@ pub fn IndexedBuilderState(comptime fork: ForkSeq) type {
             return self.index_by_pubkey.getContext(pubkey.*, self.context);
         }
 
-        /// `pubkey` is the one a request names, with its prefix from Izar
         pub fn addBuilder(self: *Self, pubkey: *const [48]u8, address: *const [20]u8, amount: u64) !void {
             const builder = ForkTypes(fork).Builder.Type{
-                .pubkey = if (comptime fork.gte(.izar)) pubkey[8..48].* else pubkey.*,
+                .pubkey = pubkey.*,
                 .version = c.PAYLOAD_BUILDER_VERSION,
                 .execution_address = address.*,
                 .balance = amount,

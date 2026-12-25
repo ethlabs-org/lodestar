@@ -35,15 +35,10 @@ fn hashLegacy(input: anytype, domain: LegacyDomain) [40]u8 {
     return out;
 }
 
-/// XMSS public key that a deposit naming `pubkey` is for. A deposit made for a BLS public key creates a validator or
-/// builder that nobody can sign for, which is exited at once to refund the withdrawal credentials
-pub fn computeDepositPubkey(pubkey: *const BLSPubkey, withdrawal_credentials: *const [32]u8) XmssPubkey {
-    if (!isLegacyPubkey(pubkey)) return pubkey[8..48].*;
+/// XMSS public key that `process_legacy_deposits` derives for the validator that refunds a deposit. It depends on the
+/// credentials, so that a deposit cannot top up a validator with others
+pub fn computeRefundPubkey(pubkey: *const BLSPubkey, withdrawal_credentials: *const [32]u8) XmssPubkey {
     return hashLegacy(pubkey ++ withdrawal_credentials.*, .deposit_pubkey);
-}
-
-pub fn computeDepositVrfRoot(pubkey: *const BLSPubkey, signature: *const [96]u8) VrfRoot {
-    return if (isLegacyPubkey(pubkey)) computeLegacyVrfRoot(pubkey) else signature[0..40].*;
 }
 
 /// Whether a derived key can equal `xmss_pubkey`
@@ -102,5 +97,5 @@ test "legacy keys are the keccak256 digest of the BLS public key and a domain, f
     _ = try std.fmt.hexToBytes(&expected, "307b73d0364ef5d33df6fe78afa02a101f1eff8bca1d9472c7a76e77b135e4190000000000000000");
     try std.testing.expectEqualSlices(u8, &expected, &computeLegacyVrfRoot(&pubkey));
     _ = try std.fmt.hexToBytes(&expected, "bfca1ba361a83c7ced80bc99e1dc680f3c40238f2a8da65875c5079ad9086fc50000000000000000");
-    try std.testing.expectEqualSlices(u8, &expected, &computeDepositPubkey(&pubkey, &withdrawal_credentials));
+    try std.testing.expectEqualSlices(u8, &expected, &computeRefundPubkey(&pubkey, &withdrawal_credentials));
 }

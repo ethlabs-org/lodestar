@@ -216,48 +216,28 @@ pub fn addValidatorToRegistry(
     try balances.push(amount);
 }
 
-/// Deposits from Izar carry the VRF root in place of a signature.
-pub fn addIzarValidatorToRegistry(
-    io: std.Io,
-    config: *const BeaconConfig,
-    epoch_cache: *EpochCache,
-    state: *BeaconState(.izar),
-    deposit: *const types.electra.PendingDeposit.Type,
-) !void {
-    const requested_threshold = getRequestedSweepThreshold(&deposit.withdrawal_credentials);
+/// `get_validator_from_deposit` of Izar
+pub fn getIzarValidatorFromDeposit(
+    pubkey: izar.XmssPubkey,
+    vrf_root: izar.VrfRoot,
+    withdrawal_credentials: *const WithdrawalCredentials,
+    amount: u64,
+) types.izar.Validator.Type {
+    const requested_threshold = getRequestedSweepThreshold(withdrawal_credentials);
     const max_effective_balance = if (isSweepThresholdInRange(requested_threshold)) requested_threshold else preset.MAX_EFFECTIVE_BALANCE_IZAR;
-    var validator: types.izar.Validator.Type = .{
+    return .{
         .version = 0,
-        .pubkey = izar.computeDepositPubkey(&deposit.pubkey, &deposit.withdrawal_credentials),
-        .vrf_root = izar.computeDepositVrfRoot(&deposit.pubkey, &deposit.signature),
-        .execution_address = deposit.withdrawal_credentials[12..32].*,
+        .pubkey = pubkey,
+        .vrf_root = vrf_root,
+        .execution_address = withdrawal_credentials[12..32].*,
         .max_effective_balance = max_effective_balance,
-        .effective_balance = @min(deposit.amount - deposit.amount % preset.EFFECTIVE_BALANCE_INCREMENT, max_effective_balance),
+        .effective_balance = @min(amount - amount % preset.EFFECTIVE_BALANCE_INCREMENT, max_effective_balance),
         .slashed = false,
         .activation_eligibility_epoch = c.FAR_FUTURE_EPOCH,
         .activation_epoch = c.FAR_FUTURE_EPOCH,
         .exit_epoch = c.FAR_FUTURE_EPOCH,
         .withdrawable_epoch = c.FAR_FUTURE_EPOCH,
     };
-    if (izar.isLegacyPubkey(&deposit.pubkey)) {
-        validator.exit_epoch = epoch_cache.epoch;
-        validator.withdrawable_epoch = epoch_cache.epoch + config.chain.MIN_VALIDATOR_WITHDRAWABILITY_DELAY;
-    }
-
-    var validators = try state.validators();
-    const validator_index = try validators.length();
-    try validators.pushValue(&validator);
-    try epoch_cache.effectiveBalanceIncrementsAppend(validator_index, validator.effective_balance);
-    try epoch_cache.pubkey_cache.addXmssPubkey(io, validator.pubkey, validator_index);
-
-    var inactivity_scores = try state.inactivityScores();
-    try inactivity_scores.push(0);
-    var previous_epoch_participation = try state.previousEpochParticipation();
-    try previous_epoch_participation.push(0);
-    var current_epoch_participation = try state.currentEpochParticipation();
-    try current_epoch_participation.push(0);
-    var balances = try state.balances();
-    try balances.push(deposit.amount);
 }
 
 /// refer to https://github.com/ethereum/consensus-specs/blob/v1.5.0/specs/electra/beacon-chain.md#new-is_valid_deposit_signature

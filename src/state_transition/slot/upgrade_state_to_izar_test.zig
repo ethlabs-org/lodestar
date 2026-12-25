@@ -20,26 +20,26 @@ const slashValidator = @import("../block/slash_validator.zig").slashValidator;
 const buildSlashingsCacheIfNeeded = @import("../cache/slashings_cache.zig").buildFromStateIfNeeded;
 
 const io = std.testing.io;
-const upgrade_epoch = 5;
+pub const upgrade_epoch = 5;
 const finalized_epoch = 3;
-const finalized_slot = finalized_epoch * preset.SLOTS_PER_EPOCH;
-const upgrade_slot = upgrade_epoch * preset.SLOTS_PER_EPOCH;
+pub const finalized_slot = finalized_epoch * preset.SLOTS_PER_EPOCH;
+pub const upgrade_slot = upgrade_epoch * preset.SLOTS_PER_EPOCH;
 
 // Enough registered validators for a committee in every slot after the upgrade
 const registered_count = 3 * preset.SLOTS_PER_EPOCH;
-const validator_count = registered_count + 15;
+pub const validator_count = registered_count + 15;
 // Registered after the finalized slot
-const unfinalized_index = registered_count;
+pub const unfinalized_index = registered_count;
 // Registered at the finalized slot and overwritten after it
-const overwritten_index = registered_count + 1;
-const unregistered_index = registered_count + 2;
-const slashed_index = registered_count + 3;
-const slashed_withdrawable_epoch = upgrade_epoch + 1000;
-const exited_index = registered_count + 4;
+pub const overwritten_index = registered_count + 1;
+pub const unregistered_index = registered_count + 2;
+pub const slashed_index = registered_count + 3;
+pub const slashed_withdrawable_epoch = upgrade_epoch + 1000;
+pub const exited_index = registered_count + 4;
 const exited_exit_epoch = upgrade_epoch - 2;
 const exited_withdrawable_epoch = upgrade_epoch + 1;
 // Exits after the upgrade epoch on its own
-const exiting_index = registered_count + 5;
+pub const exiting_index = registered_count + 5;
 // Registered consolidations
 const source_index = registered_count + 6;
 const oversized_source_index = registered_count + 7;
@@ -58,11 +58,11 @@ const exiting_source_index = registered_count + 13;
 // Pending consolidation into the oversized target, applied before the registered one
 const pending_oversized_source_index = registered_count + 14;
 
-const eth = 1_000_000_000;
-const target_index = 0;
+pub const eth = 1_000_000_000;
+pub const target_index = 0;
 const threshold_index = 1;
 const raised_threshold_index = 2;
-const oversized_target_index = 3;
+pub const oversized_target_index = 3;
 const topped_up_index = 4;
 const pending_target_index = 5;
 // Registered with a pending partial withdrawal
@@ -71,6 +71,8 @@ const partial_withdrawal_index = 6;
 const raised_cap_index = 7;
 // Voted for the target of the last Heze epoch
 const voted_index = 8;
+// Registered, and with enough balance to register late on a branch where that registration does not count
+pub const late_index = 9;
 const source_balance = 1900 * eth + eth / 2;
 const target_balance = 2000 * eth;
 // Reserved by pending partial withdrawals of the pending source
@@ -92,9 +94,9 @@ const pending_payments = [_]struct { builder: u64, amount: u64, weight: u64 }{
     .{ .builder = exiting_builder, .amount = 55, .weight = 1 },
 };
 
-const unknown_bls_pubkey: [48]u8 = @splat(0x99);
+pub const unknown_bls_pubkey: [48]u8 = @splat(0x99);
 
-fn pqData(index: usize) [80]u8 {
+pub fn pqData(index: usize) [80]u8 {
     var pq_data: [80]u8 = @splat(0xaa);
     std.mem.writeInt(u64, pq_data[0..8], index, .little);
     @memset(pq_data[40..80], 0xbb);
@@ -108,6 +110,8 @@ fn balanceOf(index: usize) u64 {
         target_index => target_balance,
         raised_threshold_index => 100 * eth + eth / 2,
         raised_cap_index => 2050 * eth + eth / 2,
+        // Can register late after the penalties of the last Heze epoch
+        late_index, unfinalized_index, overwritten_index, unregistered_index, exiting_index => 40 * eth,
         // Together above the sweep threshold of the target
         oversized_source_index => 2048 * eth,
         oversized_target_index => preset.MAX_EFFECTIVE_BALANCE_IZAR - 2046 * eth,
@@ -137,7 +141,7 @@ fn builderPqData(index: usize) [40]u8 {
     return pq_data;
 }
 
-const Fixture = struct {
+pub const Fixture = struct {
     allocator: std.mem.Allocator,
     pool: Node.Pool,
     config: BeaconConfig,
@@ -147,7 +151,7 @@ const Fixture = struct {
 
     /// A state in the last slot of Heze. Initialized in place because the cached state points into `config` and
     /// `pubkeys`
-    fn init(self: *Fixture, allocator: std.mem.Allocator) !void {
+    pub fn init(self: *Fixture, allocator: std.mem.Allocator) !void {
         const slot = upgrade_slot - 1;
         self.allocator = allocator;
         self.pool = try Node.Pool.init(.{ .page_allocator = allocator, .allocator = allocator, .pool_size = 2_000_000 });
@@ -303,7 +307,7 @@ const Fixture = struct {
         );
     }
 
-    fn deinit(self: *Fixture) void {
+    pub fn deinit(self: *Fixture) void {
         deinitReusedEpochTransitionCache();
         self.cached.deinit();
         self.allocator.destroy(self.cached);
@@ -313,24 +317,29 @@ const Fixture = struct {
 
     /// A Heze state in the fork epoch cannot be cached, so the upgrade runs as on a node, at the end of the epoch
     /// transition into the fork epoch
-    fn upgrade(self: *Fixture) !void {
+    pub fn upgrade(self: *Fixture) !void {
         try processSlots(self.allocator, io, self.cached, upgrade_slot, null, null);
         try std.testing.expectEqual(.izar, self.cached.state.forkSeq());
     }
 
     /// The upgraded state, loaded again from its bytes
     fn load(self: *Fixture) !*CachedBeaconState {
-        const bytes = try self.cached.state.serialize(self.allocator);
+        return self.reload(self.cached, &self.pubkeys);
+    }
+
+    /// `cached`, loaded again from its bytes with the pubkey cache of a node
+    pub fn reload(self: *Fixture, cached: *CachedBeaconState, pubkeys: *PubkeyCache) !*CachedBeaconState {
+        const bytes = try cached.state.serialize(self.allocator);
         defer self.allocator.free(bytes);
         const any_state = try self.allocator.create(AnyBeaconState);
         errdefer self.allocator.destroy(any_state);
-        any_state.* = try AnyBeaconState.deserialize(self.allocator, &self.pool, .izar, bytes);
+        any_state.* = try AnyBeaconState.deserialize(self.allocator, &self.pool, cached.state.forkSeq(), bytes);
         errdefer any_state.deinit();
         return CachedBeaconState.createCachedBeaconState(
             self.allocator,
             io,
             any_state,
-            .{ .config = &self.config, .pubkey_cache = &self.pubkeys },
+            .{ .config = &self.config, .pubkey_cache = pubkeys },
             .{ .skip_sync_committee_cache = true, .skip_sync_pubkeys = false },
         );
     }
@@ -443,7 +452,7 @@ test "Izar upgrade gives registered validators and builders their PQ public key 
 }
 
 /// The epoch transition before the upgrade costs a validator that did not attest a fraction of an ETH
-fn expectAfterPenalties(expected: u64, actual: u64) !void {
+pub fn expectAfterPenalties(expected: u64, actual: u64) !void {
     try std.testing.expect(actual <= expected and expected - actual < eth / 2);
 }
 
@@ -568,19 +577,12 @@ test "resetActiveValidators leaves a usable epoch cache when an allocation fails
     try std.testing.expect(failures > 0);
 }
 
-test "Izar upgrade renames pending deposits and settles the payments of unregistered builders" {
+test "Izar upgrade settles the payments of unregistered builders" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
     try fixture.upgrade();
     const state = fixture.cached.state.castToFork(.izar);
-
-    var deposits_view = try state.pendingDeposits();
-    const deposits = try deposits_view.getAllReadonlyValues(std.testing.allocator);
-    defer std.testing.allocator.free(deposits);
-    try std.testing.expectEqual(2, deposits.len);
-    try std.testing.expectEqualSlices(u8, &izar.padXmssPubkey(pqData(topped_up_index)[0..40]), &deposits[0].pubkey);
-    try std.testing.expectEqualSlices(u8, &unknown_bls_pubkey, &deposits[1].pubkey);
 
     // The payments of unregistered and exiting builders that reached the quorum are paid, the others are dropped
     var withdrawals_view = try state.inner.get("builder_pending_withdrawals");
@@ -600,28 +602,17 @@ test "Izar upgrade renames pending deposits and settles the payments of unregist
     }
 }
 
-test "Izar epoch transition keeps a balance above 2048 ETH and applies a renamed deposit" {
+test "Izar epoch transition keeps a balance above 2048 ETH" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator);
     defer fixture.deinit();
     try fixture.upgrade();
-    const finalized_checkpoint: ct.phase0.Checkpoint.Type = .{ .epoch = upgrade_epoch - 1, .root = @splat(0x22) };
-    try fixture.cached.state.castToFork(.izar).inner.setValue("finalized_checkpoint", &finalized_checkpoint);
-    var before = try fixture.cached.state.castToFork(.izar).balances();
-    const topped_up_before = try before.get(topped_up_index);
-
     try processSlots(fixture.allocator, io, fixture.cached, upgrade_slot + preset.SLOTS_PER_EPOCH, null, null);
     const state = fixture.cached.state.castToFork(.izar);
     const validators = try state.validatorsPtrSlice(std.testing.allocator);
     defer std.testing.allocator.free(validators);
     try std.testing.expect(validators[target_index].effective_balance >= 3899 * eth);
     try std.testing.expectEqual(validators[target_index].effective_balance / eth, fixture.cached.epoch_cache.getEffectiveBalanceIncrements().items[target_index]);
-
-    // Nobody attests, so the penalties of one epoch are far below the deposit
-    var balances = try state.balances();
-    try std.testing.expect(try balances.get(topped_up_index) > topped_up_before + eth / 2);
-    var deposits = try state.pendingDeposits();
-    try std.testing.expectEqual(0, try deposits.length());
 }
 
 test "Izar epoch transition lowers an effective balance above the maximum of its validator" {
@@ -700,56 +691,6 @@ test "Izar upgrade leaves the same target balances in the epoch cache as a state
     try std.testing.expectEqual(loaded.epoch_cache.current_target_unslashed_balance_increments, fixture.cached.epoch_cache.current_target_unslashed_balance_increments);
 }
 
-test "Izar deposits create validators with the VRF root of the deposit and refund deposits for BLS public keys" {
-    var fixture: Fixture = undefined;
-    try fixture.init(std.testing.allocator);
-    defer fixture.deinit();
-    try fixture.upgrade();
-    const finalized_checkpoint: ct.phase0.Checkpoint.Type = .{ .epoch = upgrade_epoch - 1, .root = @splat(0x22) };
-    var state = fixture.cached.state.castToFork(.izar);
-    try state.inner.setValue("finalized_checkpoint", &finalized_checkpoint);
-
-    const new_pq_data = pqData(999);
-    var signature: [96]u8 = @splat(0);
-    signature[0..40].* = new_pq_data[40..80].*;
-    const credentials = [_]u8{ c.COMPOUNDING_WITHDRAWAL_PREFIX, 64, 0 } ++ @as([29]u8, @splat(0x55));
-    const pubkeys = [_][48]u8{ izar.padXmssPubkey(new_pq_data[0..40]), unknown_bls_pubkey, unknown_bls_pubkey, izar.padXmssPubkey(new_pq_data[0..40]) };
-    var pending_deposits = try state.pendingDeposits();
-    for (pubkeys) |pubkey| {
-        try pending_deposits.pushValue(&.{ .pubkey = pubkey, .withdrawal_credentials = credentials, .amount = 40 * eth, .signature = signature, .slot = finalized_slot });
-    }
-
-    const next_slot = upgrade_slot + preset.SLOTS_PER_EPOCH;
-    try processSlots(fixture.allocator, io, fixture.cached, next_slot, null, null);
-    state = fixture.cached.state.castToFork(.izar);
-    const validators = try state.validatorsPtrSlice(std.testing.allocator);
-    defer std.testing.allocator.free(validators);
-    const balances = try state.balancesSlice(std.testing.allocator);
-    defer std.testing.allocator.free(balances);
-    try std.testing.expectEqual(validator_count + 2, validators.len);
-    try std.testing.expectEqual(validators.len, balances.len);
-
-    const created = validators[validator_count];
-    try std.testing.expectEqualSlices(u8, new_pq_data[0..40], &created.pubkey);
-    try std.testing.expectEqualSlices(u8, new_pq_data[40..80], &created.vrf_root);
-    try std.testing.expectEqual(64 * eth, created.max_effective_balance);
-    try std.testing.expectEqual(64 * eth, created.effective_balance);
-    try std.testing.expectEqual(80 * eth, balances[validator_count]);
-    try std.testing.expectEqual(c.FAR_FUTURE_EPOCH, created.exit_epoch);
-
-    const refunded = validators[validator_count + 1];
-    try std.testing.expectEqualSlices(u8, &izar.computeDepositPubkey(&unknown_bls_pubkey, &credentials), &refunded.pubkey);
-    try std.testing.expectEqualSlices(u8, &izar.computeLegacyVrfRoot(&unknown_bls_pubkey), &refunded.vrf_root);
-    try std.testing.expectEqual(upgrade_epoch, refunded.exit_epoch);
-    try std.testing.expectEqual(upgrade_epoch + fixture.config.chain.MIN_VALIDATOR_WITHDRAWABILITY_DELAY, refunded.withdrawable_epoch);
-    // The second deposit waits until the validator of the first is withdrawable
-    try std.testing.expectEqual(40 * eth, balances[validator_count + 1]);
-    var postponed = try state.pendingDeposits();
-    try std.testing.expectEqual(1, try postponed.length());
-
-    try processSlots(fixture.allocator, io, fixture.cached, next_slot + preset.SLOTS_PER_EPOCH, null, null);
-}
-
 test "Izar upgrade computes the duties of the upgrade epoch and the next for the validators that are left" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator);
@@ -810,4 +751,147 @@ test "Izar upgrade computes the duties of the upgrade epoch and the next for the
 
     try std.testing.expectEqual(null, cached.pq_registration_positions.rc);
     try std.testing.expectEqual(0, fixture.pubkeys.pq_registrants.countUnlocked());
+}
+
+pub const credentials_a = [_]u8{c.COMPOUNDING_WITHDRAWAL_PREFIX} ++ @as([31]u8, @splat(0x0a));
+pub const credentials_b = [_]u8{c.ETH1_ADDRESS_WITHDRAWAL_PREFIX} ++ @as([31]u8, @splat(0x0b));
+
+pub fn setDeposits(cached: *CachedBeaconState, deposits: []const ct.electra.PendingDeposit.Type) !void {
+    var list: ct.heze.PendingDeposits.Type = .empty;
+    defer list.deinit(std.testing.allocator);
+    try list.appendSlice(std.testing.allocator, deposits);
+    try cached.state.castToFork(.heze).inner.setValue("pending_deposits", &list);
+    try cached.state.commit();
+}
+
+pub fn depositFor(pubkey: [48]u8, withdrawal_credentials: [32]u8, amount: u64) ct.electra.PendingDeposit.Type {
+    // After the finalized slot, so that no Heze epoch transition applies it
+    return .{ .pubkey = pubkey, .withdrawal_credentials = withdrawal_credentials, .amount = amount, .signature = @splat(0), .slot = finalized_slot + 1 };
+}
+
+pub fn getValidator(cached: *CachedBeaconState, index: usize) !ct.izar.Validator.Type {
+    var validators = try cached.state.castToFork(.izar).validators();
+    var validator: ct.izar.Validator.Type = undefined;
+    try validators.getValue(index, &validator);
+    return validator;
+}
+
+pub fn getBalance(cached: *CachedBeaconState, index: usize) !u64 {
+    var balances = try cached.state.castToFork(.izar).balances();
+    return balances.get(index);
+}
+
+pub fn destroy(cached: *CachedBeaconState) void {
+    cached.deinit();
+    std.testing.allocator.destroy(cached);
+}
+
+pub fn stateRoot(cached: *CachedBeaconState) ![32]u8 {
+    return (try cached.state.hashTreeRoot()).*;
+}
+
+/// Advances to the first slot of the `count`-th epoch after the upgrade
+pub fn toEpoch(cached: *CachedBeaconState, count: u64) !void {
+    try processSlots(std.testing.allocator, io, cached, upgrade_slot + count * preset.SLOTS_PER_EPOCH, null, null);
+}
+
+test "the upgrade applies every pending deposit" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const known = fixture.validator_pubkeys;
+    const new_pubkey = unknown_bls_pubkey;
+    const xmss_named = izar.padXmssPubkey(pqData(1)[0..40]);
+    const no_topups = try fixture.cached.clone(std.testing.allocator, .{});
+    defer destroy(no_topups);
+    try setDeposits(no_topups, &.{});
+    const topped_up = [_]usize{ target_index, 1, slashed_index, exiting_index, unregistered_index };
+    var deposits: std.ArrayList(ct.electra.PendingDeposit.Type) = .empty;
+    defer deposits.deinit(std.testing.allocator);
+    // The credentials of a top-up do not matter
+    for (topped_up) |index| try deposits.append(std.testing.allocator, depositFor(known[index], @splat(0), 3 * eth));
+    try deposits.appendSlice(std.testing.allocator, &.{
+        depositFor(known[1], credentials_a, 60 * eth),
+        depositFor(new_pubkey, credentials_a, 19 * eth / 10),
+        depositFor(new_pubkey, credentials_b, 5 * eth),
+        depositFor(new_pubkey, @splat(0), 7 * eth),
+        depositFor(xmss_named, credentials_a, 32 * eth),
+        depositFor(new_pubkey, credentials_a, 3 * eth / 10),
+    });
+    try setDeposits(fixture.cached, deposits.items);
+    try fixture.upgrade();
+    try toEpoch(no_topups, 0);
+    const cached = fixture.cached;
+
+    for (topped_up) |index| {
+        const amount: u64 = if (index == 1) 63 * eth else 3 * eth;
+        try std.testing.expectEqual(try getBalance(no_topups, index) + amount, try getBalance(cached, index));
+    }
+    // Validator 1 has a sweep threshold of 40 ETH, the excess stays for the sweep. The first core counts the top-up
+    try std.testing.expectEqual(40 * eth, (try getValidator(cached, 1)).effective_balance);
+    try std.testing.expectEqual(40, cached.epoch_cache.getEffectiveBalanceIncrements().items[1]);
+    try std.testing.expectEqual(42 * eth, (try getValidator(cached, unregistered_index)).effective_balance);
+
+    const state = cached.state.castToFork(.izar);
+    try std.testing.expectEqual(validator_count + 3, try state.validatorsCount());
+    for (
+        [_][48]u8{ new_pubkey, new_pubkey, xmss_named },
+        [_][32]u8{ credentials_a, credentials_b, credentials_a },
+        [_]u64{ 22 * eth / 10, 5 * eth, 32 * eth },
+        // 2.2 ETH does not exceed the first deposit's effective balance of 1 ETH by the hysteresis threshold
+        [_]u64{ eth, 5 * eth, 32 * eth },
+        validator_count..,
+    ) |pubkey, credentials, balance, effective_balance, index| {
+        const refund = try getValidator(cached, index);
+        try std.testing.expectEqual(izar.computeRefundPubkey(&pubkey, &credentials), refund.pubkey);
+        try std.testing.expectEqual(izar.computeLegacyVrfRoot(&pubkey), refund.vrf_root);
+        try std.testing.expectEqualSlices(u8, credentials[12..], &refund.execution_address);
+        try std.testing.expectEqual(effective_balance, refund.effective_balance);
+        try std.testing.expectEqual(upgrade_epoch, refund.exit_epoch);
+        try std.testing.expectEqual(upgrade_epoch + fixture.config.chain.MIN_VALIDATOR_WITHDRAWABILITY_DELAY, refund.withdrawable_epoch);
+        try std.testing.expectEqual(balance, try getBalance(cached, index));
+        try std.testing.expectEqual(null, fixture.pubkeys.getXmssPubkey(io, index));
+    }
+    try std.testing.expectEqual(validator_count + 3, cached.epoch_cache.getEffectiveBalanceIncrements().items.len);
+    try std.testing.expectEqual(0, try state.depositBalanceToConsume());
+    var left = try state.pendingDeposits();
+    try std.testing.expectEqual(0, try left.length());
+    // The appended validators have an entry in every list of the registry
+    try toEpoch(cached, 1);
+    const loaded = try fixture.reload(cached, &fixture.pubkeys);
+    defer destroy(loaded);
+    try toEpoch(loaded, 2);
+    try toEpoch(cached, 2);
+    try std.testing.expectEqual(try stateRoot(loaded), try stateRoot(cached));
+}
+
+test "upgrading one Heze state again gives the same state" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    try setDeposits(fixture.cached, &.{
+        depositFor(fixture.validator_pubkeys[2], credentials_a, eth),
+        depositFor(unknown_bls_pubkey, credentials_a, eth),
+        depositFor(unknown_bls_pubkey, credentials_b, eth),
+    });
+    const other = try fixture.cached.clone(std.testing.allocator, .{});
+    defer destroy(other);
+    var fresh_pubkeys = PubkeyCache.init(std.testing.allocator, io);
+    defer fresh_pubkeys.deinit();
+    const restarted = try fixture.reload(fixture.cached, &fresh_pubkeys);
+    defer destroy(restarted);
+    const skipped = try fixture.cached.clone(std.testing.allocator, .{});
+    defer destroy(skipped);
+
+    try fixture.upgrade();
+    const expected = try stateRoot(fixture.cached);
+    for ([_]*CachedBeaconState{ other, restarted }) |cached| {
+        try toEpoch(cached, 0);
+        try std.testing.expectEqual(expected, try stateRoot(cached));
+    }
+    try processSlots(std.testing.allocator, io, skipped, upgrade_slot + 3, null, null);
+    for ([_]*CachedBeaconState{ fixture.cached, other, restarted }) |cached| {
+        for (1..4) |i| try processSlots(std.testing.allocator, io, cached, upgrade_slot + i, null, null);
+        try std.testing.expectEqual(try stateRoot(skipped), try stateRoot(cached));
+    }
 }

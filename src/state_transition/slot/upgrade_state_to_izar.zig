@@ -10,8 +10,9 @@
 //!    consolidation survives the upgrade.
 //! 3. A builder that has not initiated an exit takes the key of its registration, finalized or not. Every other
 //!    builder gets a key derived from its BLS public key and is exited, and its pending payments are settled.
-//! 4. Pending deposits follow their validator, the pending partial withdrawals of legacy validators are dropped, and
-//!    effective balances are updated.
+//! 4. The pending partial withdrawals of legacy validators are dropped. Every pending deposit is applied, finalized or
+//!    not, without checking its signature: it tops up its validator, or is refunded through a new one that is exited at
+//!    the upgrade epoch and that nobody can sign for. Then effective balances are updated.
 //! 5. The exits take effect at once, unlike any exit before Izar, so the committees, the proposers and the
 //!    payload timeliness committees of the upgrade epoch and the next are computed again.
 const std = @import("std");
@@ -45,6 +46,7 @@ const isSweepThresholdInRange = validator_utils.isSweepThresholdInRange;
 const getWithdrawalAddress = validator_utils.getWithdrawalAddress;
 const hasWithdrawalAddress = validator_utils.hasWithdrawalAddress;
 const izar = @import("../utils/izar.zig");
+const getIzarValidatorFromDeposit = @import("../block/process_deposit.zig").getIzarValidatorFromDeposit;
 const attesting_set = @import("../utils/attesting_set.zig");
 const validator_chunks = @import("../utils/validator_chunks.zig");
 const seed_utils = @import("../utils/seed.zig");
@@ -87,18 +89,18 @@ pub fn upgradeStateToIzar(
     var validators = try ValidatorUpgrade.init(allocator, heze_state, epoch, finalized_slot);
     defer validators.deinit();
     try validators.applyConsolidations(heze_state);
+    try validators.applyPendingDeposits(io, epoch_cache, heze_state, epoch + config.chain.MIN_VALIDATOR_WITHDRAWABILITY_DELAY);
     const builder_payment_quorum = validators.builderPaymentQuorum();
     const upgraded_validators = try validators.upgraded(io, legacy_withdrawable_epoch);
     defer allocator.free(upgraded_validators);
-    try validators.writeTo(&state, upgraded_validators);
+    try validators.writeTo(epoch_cache, &state, upgraded_validators);
     observeStep(io, .validators, &step_started);
 
     try upgradeBuilders(allocator, io, heze_state, &state, epoch, builder_payment_quorum);
     observeStep(io, .builders, &step_started);
-    try upgradePendingDeposits(allocator, io, epoch_cache, heze_state, &state, upgraded_validators);
     try validators.writePendingPartialWithdrawals(&state);
     try state.commit();
-    observeStep(io, .pending_deposits, &step_started);
+    observeStep(io, .pending_partial_withdrawals, &step_started);
 
     {
         const records = try state.validatorsPtrSlice(allocator);
@@ -161,8 +163,11 @@ const ValidatorUpgrade = struct {
     max_effective_balances: []u64,
     /// Validators whose upgraded key is the one derived from their BLS public key, see `is_legacy_validator`
     legacy: std.DynamicBitSetUnmanaged,
-    /// Sources and targets of a consolidation that moved balance
+    /// Validators whose balance the upgrade changes
     moved: std.DynamicBitSetUnmanaged,
+    /// Validators that pending deposits create, and their balances
+    created: std.ArrayList(ct.izar.Validator.Type) = .empty,
+    created_balances: std.ArrayList(u64) = .empty,
 
     fn init(allocator: Allocator, heze_state: *BeaconState(.heze), epoch: Epoch, finalized_slot: Slot) !ValidatorUpgrade {
         const validators = try heze_state.validatorsPtrSlice(allocator);
@@ -225,6 +230,8 @@ const ValidatorUpgrade = struct {
         self.allocator.free(self.max_effective_balances);
         self.legacy.deinit(self.allocator);
         self.moved.deinit(self.allocator);
+        self.created.deinit(self.allocator);
+        self.created_balances.deinit(self.allocator);
     }
 
     /// Applies the pending consolidations of the Heze state in queue order, then the eligible consolidations via
@@ -275,6 +282,42 @@ const ValidatorUpgrade = struct {
         self.moved.set(target);
     }
 
+    /// `process_legacy_deposits`, after the consolidations, which fill their targets up to the sweep threshold
+    fn applyPendingDeposits(self: *ValidatorUpgrade, io: std.Io, epoch_cache: *const EpochCache, heze_state: *BeaconState(.heze), withdrawable_epoch: Epoch) !void {
+        var deposits_view = try heze_state.pendingDeposits();
+        const deposits = try deposits_view.getAllReadonlyValues(self.allocator);
+        defer self.allocator.free(deposits);
+        var created_of: std.AutoHashMapUnmanaged(izar.XmssPubkey, u32) = .empty;
+        defer created_of.deinit(self.allocator);
+
+        for (deposits) |*deposit| {
+            if (try izar.findValidatorIndex(.heze, io, epoch_cache, heze_state, &deposit.pubkey)) |validator_index| {
+                const index: usize = @intCast(validator_index);
+                self.balances[index] = try std.math.add(u64, self.balances[index], deposit.amount);
+                self.moved.set(index);
+                continue;
+            }
+            if (deposit.withdrawal_credentials[0] == c.BLS_WITHDRAWAL_PREFIX) continue;
+
+            const pubkey = izar.computeRefundPubkey(&deposit.pubkey, &deposit.withdrawal_credentials);
+            const entry = try created_of.getOrPut(self.allocator, pubkey);
+            if (entry.found_existing) {
+                const balance = &self.created_balances.items[entry.value_ptr.*];
+                balance.* = try std.math.add(u64, balance.*, deposit.amount);
+                continue;
+            }
+            entry.value_ptr.* = @intCast(self.created.items.len);
+            const validator = try self.created.addOne(self.allocator);
+            validator.* = getIzarValidatorFromDeposit(pubkey, izar.computeLegacyVrfRoot(&deposit.pubkey), &deposit.withdrawal_credentials, deposit.amount);
+            validator.exit_epoch = self.epoch;
+            validator.withdrawable_epoch = withdrawable_epoch;
+            try self.created_balances.append(self.allocator, deposit.amount);
+        }
+        for (self.created.items, self.created_balances.items) |*validator, balance| {
+            validator.effective_balance = updatedEffectiveBalance(validator.effective_balance, balance, validator.max_effective_balance);
+        }
+    }
+
     /// `get_builder_payment_quorum_threshold` of the Heze state
     fn builderPaymentQuorum(self: *const ValidatorUpgrade) u64 {
         var total_active_balance: u64 = 0;
@@ -288,10 +331,11 @@ const ValidatorUpgrade = struct {
 
     /// Owned by the caller
     fn upgraded(self: *const ValidatorUpgrade, io: std.Io, legacy_withdrawable_epoch: Epoch) ![]ct.izar.Validator.Type {
-        const validators = try self.allocator.alloc(ct.izar.Validator.Type, self.validators.len);
+        const validators = try self.allocator.alloc(ct.izar.Validator.Type, self.validators.len + self.created.items.len);
         errdefer self.allocator.free(validators);
         const records: UpgradedRecords = .{ .upgrade = self, .validators = validators, .legacy_withdrawable_epoch = legacy_withdrawable_epoch };
-        try validator_chunks.run(io, validators.len, &records, UpgradedRecords.fill);
+        try validator_chunks.run(io, self.validators.len, &records, UpgradedRecords.fill);
+        @memcpy(validators[self.validators.len..], self.created.items);
         return validators;
     }
 
@@ -347,13 +391,28 @@ const ValidatorUpgrade = struct {
         validator.withdrawable_epoch = @max(pre.withdrawable_epoch, legacy_withdrawable_epoch);
     }
 
-    fn writeTo(self: *const ValidatorUpgrade, state: *BeaconState(.izar), validators: []ct.izar.Validator.Type) !void {
+    fn writeTo(self: *const ValidatorUpgrade, epoch_cache: *EpochCache, state: *BeaconState(.izar), validators: []ct.izar.Validator.Type) !void {
         const list = ct.izar.Validators.Type.fromOwnedSlice(validators);
         try state.inner.setValue("validators", &list);
 
         var balances = try state.balances();
         var moved = self.moved.iterator(.{});
         while (moved.next()) |index| try balances.set(index, self.balances[index]);
+
+        var previous_epoch_participation = try state.previousEpochParticipation();
+        var current_epoch_participation = try state.currentEpochParticipation();
+        var inactivity_scores = try state.inactivityScores();
+        for (self.created.items, self.created_balances.items, self.validators.len..) |*validator, balance, index| {
+            try balances.push(balance);
+            try previous_epoch_participation.push(0);
+            try current_epoch_participation.push(0);
+            try inactivity_scores.push(0);
+            try epoch_cache.effectiveBalanceIncrementsAppend(index, validator.effective_balance);
+        }
+
+        const no_deposits: ct.izar.PendingDeposits.Type = .empty;
+        try state.inner.setValue("pending_deposits", &no_deposits);
+        try state.setDepositBalanceToConsume(0);
 
         var pending_consolidations = try state.pendingConsolidations();
         if (try pending_consolidations.length() > 0) {
@@ -454,34 +513,6 @@ fn upgradeBuilders(
         if (payment.weight >= payment_quorum) try withdrawals.pushValue(&payment.withdrawal);
         try payments.setValue(slot_index, &ct.izar.BuilderPendingPayment.default_value);
     }
-}
-
-fn upgradePendingDeposits(
-    allocator: Allocator,
-    io: std.Io,
-    epoch_cache: *const EpochCache,
-    heze_state: *BeaconState(.heze),
-    state: *BeaconState(.izar),
-    validators: []const ct.izar.Validator.Type,
-) !void {
-    var pre_deposits_view = try heze_state.pendingDeposits();
-    const pre_deposits = try pre_deposits_view.getAllReadonlyValues(allocator);
-    defer allocator.free(pre_deposits);
-
-    var deposits: ct.izar.PendingDeposits.Type = try .initCapacity(allocator, pre_deposits.len);
-    defer deposits.deinit(allocator);
-    for (pre_deposits) |pre| {
-        var deposit = pre;
-        const validator_index = epoch_cache.pubkey_cache.get(io, pre.pubkey);
-        if (validator_index != null and validator_index.? < validators.len) {
-            deposit.pubkey = izar.padXmssPubkey(&validators[@intCast(validator_index.?)].pubkey);
-        } else if (!izar.isLegacyPubkey(&pre.pubkey)) {
-            // Not a valid deposit in Heze. It could create the validator that a deposit behind it is refunded through
-            continue;
-        }
-        deposits.appendAssumeCapacity(deposit);
-    }
-    try state.inner.setValue("pending_deposits", &deposits);
 }
 
 fn resetProposerLookahead(

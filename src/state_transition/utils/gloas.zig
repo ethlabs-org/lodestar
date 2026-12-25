@@ -166,7 +166,7 @@ pub fn addBuilderToRegistry(
     }
 
     const new_builder = ForkTypes(fork).Builder.Type{
-        .pubkey = if (comptime fork.gte(.izar)) pubkey[8..48].* else pubkey.*,
+        .pubkey = pubkey.*,
         .version = version,
         .execution_address = execution_address.*,
         .balance = amount,
