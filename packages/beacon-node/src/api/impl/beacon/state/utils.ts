@@ -1,6 +1,5 @@
 import {routes} from "@lodestar/api";
 import {CheckpointWithHex, IForkChoice} from "@lodestar/fork-choice";
-import {type PubkeyCache} from "@lodestar/native/pubkeys";
 import {GENESIS_SLOT, XMSS_DEPOSIT_PREFIX_LENGTH, XMSS_PUBKEY_SIZE} from "@lodestar/params";
 import {IBeaconStateView, IBeaconStateViewGloas} from "@lodestar/state-transition";
 import {
@@ -13,7 +12,7 @@ import {
   getValidatorStatus,
   phase0,
 } from "@lodestar/types";
-import {byteArrayEquals, fromHex, isRootHex, toHex} from "@lodestar/utils";
+import {fromHex, isRootHex, toHex} from "@lodestar/utils";
 import {IBeaconChain} from "../../../../chain/index.js";
 import {toDepositFormPubkey} from "../../../../chain/xmss.js";
 import {GENESIS_EPOCH} from "../../../../constants/index.js";
@@ -177,14 +176,13 @@ export function getStateBuilderIndex(
 export function filterStateValidatorsByStatus(
   statuses: string[],
   state: IBeaconStateView,
-  pubkeyCache: PubkeyCache,
   currentEpoch: Epoch
 ): routes.beacon.ValidatorResponse[] {
   const responses: routes.beacon.ValidatorResponse[] = [];
   const validators = state.getValidatorsByStatus(new Set(statuses), currentEpoch);
   for (const validator of validators) {
-    const validatorIndex = pubkeyCache.getIndex(validator.pubkey);
-    if (validatorIndex !== null && validatorIndex < state.validatorCount) {
+    const validatorIndex = state.getValidatorIndex(validator.pubkey);
+    if (validatorIndex !== null) {
       responses.push(toValidatorResponse(validatorIndex, validator, state.getBalance(validatorIndex), currentEpoch));
     }
   }
@@ -197,8 +195,7 @@ type StateValidatorIndexResponse =
 
 export function getStateValidatorIndex(
   id: routes.beacon.ValidatorId | BLSPubkey,
-  state: IBeaconStateView,
-  pubkeyCache: PubkeyCache
+  state: IBeaconStateView
 ): StateValidatorIndexResponse {
   if (typeof id === "string") {
     // mutate `id` and fallthrough to below
@@ -231,16 +228,8 @@ export function getStateValidatorIndex(
   if (pubkey.length !== XMSS_DEPOSIT_PREFIX_LENGTH + XMSS_PUBKEY_SIZE) {
     return {valid: false, code: 400, reason: `Invalid pubkey length ${id.length}`};
   }
-  const validatorIndex = pubkeyCache.getIndex(pubkey);
+  const validatorIndex = state.getValidatorIndex(pubkey);
   if (validatorIndex === null) {
-    return {valid: false, code: 404, reason: "Validator pubkey not found in state"};
-  }
-  if (validatorIndex >= state.validatorCount) {
-    return {valid: false, code: 404, reason: "Validator pubkey from future state"};
-  }
-  // The cache is shared by all states, and the Izar upgrade replaces the keys of a validator, not always with the same
-  // key on every branch
-  if (!byteArrayEquals(state.getValidator(validatorIndex).pubkey, pubkey)) {
     return {valid: false, code: 404, reason: "Validator pubkey not found in state"};
   }
   return {valid: true, validatorIndex};
