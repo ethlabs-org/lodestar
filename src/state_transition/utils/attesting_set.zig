@@ -130,13 +130,16 @@ pub fn isAttestingCandidate(validator: *const ct.izar.Validator.Type, epoch: u64
 }
 
 /// `initialize_attesting_sets`: an empty attesting set for the epoch before `epoch`, if any, and the sets of `epoch`
-/// and the next, which share a core of the highest ranked candidates that are not exiting.
-pub fn initializeAttestingSets(allocator: Allocator, config: *const BeaconConfig, state: *BeaconState(.izar), epoch: u64) !void {
-    var validators_view = try state.validators();
-    try validators_view.commit();
-    const validators = try validators_view.getAllReadonlyValues(allocator);
-    defer allocator.free(validators);
-
+/// and the next, which share a core of the highest ranked candidates that are not exiting. `validators` are those of
+/// `state`, `candidates` the indices of the attesting candidates of the two epochs.
+pub fn initializeAttestingSets(
+    allocator: Allocator,
+    config: *const BeaconConfig,
+    state: *BeaconState(.izar),
+    epoch: u64,
+    validators: []const ct.izar.Validator.Type,
+    candidates: *const [2][]const u32,
+) !void {
     var sets = try state.inner.get("attesting_sets");
     if (epoch > GENESIS_EPOCH) {
         var previous: ct.izar.AttestingSet.Type = .{ .epoch = epoch - 1, .core = .empty, .orbit = .empty, .orbit_candidate_count = 0 };
@@ -147,10 +150,9 @@ pub fn initializeAttestingSets(allocator: Allocator, config: *const BeaconConfig
     try getSeed(.izar, state, epoch, c.DOMAIN_ORBIT, &seed);
     var ranked: std.ArrayList(CoreRank) = .empty;
     defer ranked.deinit(allocator);
-    for (validators, 0..) |*validator, index| {
-        if (isAttestingCandidate(validator, epoch) and validator.exit_epoch == c.FAR_FUTURE_EPOCH) {
-            try ranked.append(allocator, CoreRank.compute(&seed, index, validator.effective_balance));
-        }
+    for (candidates[0]) |index| {
+        const validator = &validators[index];
+        if (validator.exit_epoch == c.FAR_FUTURE_EPOCH) try ranked.append(allocator, CoreRank.compute(&seed, index, validator.effective_balance));
     }
     std.mem.sortUnstable(CoreRank, ranked.items, {}, CoreRank.lessThan);
 
@@ -165,10 +167,10 @@ pub fn initializeAttestingSets(allocator: Allocator, config: *const BeaconConfig
 
     var orbit_candidates: std.ArrayList(u64) = .empty;
     defer orbit_candidates.deinit(allocator);
-    for ([_]u64{ epoch, epoch + 1 }) |set_epoch| {
+    for ([_]u64{ epoch, epoch + 1 }, candidates) |set_epoch, epoch_candidates| {
         orbit_candidates.clearRetainingCapacity();
-        for (validators, 0..) |*validator, index| {
-            if (isAttestingCandidate(validator, set_epoch) and !in_core.isSet(index)) try orbit_candidates.append(allocator, index);
+        for (epoch_candidates) |index| {
+            if (!in_core.isSet(index)) try orbit_candidates.append(allocator, index);
         }
         try getSeed(.izar, state, set_epoch, c.DOMAIN_ORBIT, &seed);
         const orbit = try computeOrbitIndices(allocator, config.chain.ORBIT_SIZE, &seed, orbit_candidates.items);

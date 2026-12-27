@@ -715,82 +715,65 @@ pub const EpochCache = struct {
     }
 
     /// Computes again what depends on the active validators of the current and the next epoch and on their effective
-    /// balances. The epoch transition never exits a validator at once or moves its balance, the Izar upgrade does both
-    pub fn resetActiveValidators(self: *EpochCache, comptime fork: ForkSeq, io: std.Io, state: *BeaconState(fork)) !void {
+    /// balances. The epoch transition never exits a validator at once or moves its balance, the Izar upgrade does both.
+    /// `validators` are those of `state`
+    pub fn resetActiveValidators(self: *EpochCache, io: std.Io, state: *BeaconState(.izar), validators: []const types.izar.Validator.Type) !void {
         const allocator = self.allocator;
         const next_epoch = self.epoch + 1;
-        const validators = try state.validatorsPtrSlice(allocator);
-        defer allocator.free(validators);
+        var total_active_stake_increments: u64 = 0;
         // The epoch transition cloned the increments, so no other state reads them
         const effective_balance_increments = self.effective_balance_increments.get().items;
-        for (validators, effective_balance_increments[0..validators.len]) |validator, *increments| {
+        for (validators, effective_balance_increments[0..validators.len]) |*validator, *increments| {
             increments.* = @intCast(@divFloor(validator.effective_balance, preset.EFFECTIVE_BALANCE_INCREMENT));
+            if (isActiveValidator(validator, self.epoch)) total_active_stake_increments += increments.*;
         }
 
         var current_active_indices: std.ArrayList(u32) = .empty;
         defer current_active_indices.deinit(allocator);
         var next_active_indices: std.ArrayList(u32) = .empty;
         defer next_active_indices.deinit(allocator);
+        // The attesting set of an epoch takes the place of its active validators, the base reward follows the stake of
+        // all active validators
+        inline for (.{ &current_active_indices, &next_active_indices }, .{ self.epoch, next_epoch }) |list, epoch| {
+            const indices = try attesting_set.attestingSetIndices(allocator, state, epoch);
+            defer allocator.free(indices);
+            try list.appendSlice(allocator, indices);
+        }
         var total_active_balance_increments: u64 = 0;
-        var total_active_stake_increments: u64 = 0;
-        for (validators, 0..) |validator, i| {
-            if (isActiveValidator(validator, self.epoch)) {
-                try current_active_indices.append(allocator, @intCast(i));
-                total_active_balance_increments += effective_balance_increments[i];
-            }
-            if (isActiveValidator(validator, next_epoch)) try next_active_indices.append(allocator, @intCast(i));
-        }
-        if (comptime fork.gte(.izar)) {
-            // The attesting set of an epoch takes the place of its active validators, the base reward follows the
-            // stake of all active validators
-            total_active_stake_increments = total_active_balance_increments;
-            total_active_balance_increments = 0;
-            inline for (.{ &current_active_indices, &next_active_indices }, .{ self.epoch, next_epoch }) |list, epoch| {
-                const indices = try attesting_set.attestingSetIndices(allocator, state, epoch);
-                defer allocator.free(indices);
-                list.clearRetainingCapacity();
-                try list.appendSlice(allocator, indices);
-            }
-            for (current_active_indices.items) |index| total_active_balance_increments += effective_balance_increments[index];
-        }
+        for (current_active_indices.items) |index| total_active_balance_increments += effective_balance_increments[index];
         const active_count = current_active_indices.items.len;
 
         // The upgrade gives the epoch before it an empty attesting set, so that epoch has no committees anymore
-        const previous_shuffling: ?*EpochShufflingRc = if (comptime fork.gte(.izar)) blk: {
+        const previous_shuffling: *EpochShufflingRc = blk: {
             const previous_epoch = computePreviousEpoch(self.epoch);
             var previous_active_indices: std.ArrayList(u32) = .empty;
             defer previous_active_indices.deinit(allocator);
             const indices = try attesting_set.attestingSetIndices(allocator, state, previous_epoch);
             defer allocator.free(indices);
             try previous_active_indices.appendSlice(allocator, indices);
-            break :blk try initEpochShufflingRcForFork(fork, allocator, io, state, &previous_active_indices, previous_epoch);
-        } else null;
-        errdefer if (previous_shuffling) |shuffling| shuffling.unref();
-        const current_shuffling = try initEpochShufflingRcForFork(fork, allocator, io, state, &current_active_indices, self.epoch);
+            break :blk try initEpochShufflingRcForFork(.izar, allocator, io, state, &previous_active_indices, previous_epoch);
+        };
+        errdefer previous_shuffling.unref();
+        const current_shuffling = try initEpochShufflingRcForFork(.izar, allocator, io, state, &current_active_indices, self.epoch);
         errdefer current_shuffling.unref();
-        const next_shuffling = try initEpochShufflingRcForFork(fork, allocator, io, state, &next_active_indices, next_epoch);
+        const next_shuffling = try initEpochShufflingRcForFork(.izar, allocator, io, state, &next_active_indices, next_epoch);
 
         // Nothing may fail from here on, `self` takes over the shufflings
-        if (previous_shuffling) |shuffling| {
-            self.previous_shuffling.unref();
-            self.previous_shuffling = shuffling;
-        }
+        self.previous_shuffling.unref();
+        self.previous_shuffling = previous_shuffling;
         self.current_shuffling.unref();
         self.current_shuffling = current_shuffling;
         self.next_shuffling.unref();
         self.next_shuffling = next_shuffling;
 
         self.churn_limit = getChurnLimit(self.config, active_count);
-        self.activation_churn_limit = getActivationChurnLimit(self.config, fork, active_count);
+        self.activation_churn_limit = getActivationChurnLimit(self.config, .izar, active_count);
         // Spec: `EFFECTIVE_BALANCE_INCREMENT` Gwei minimum to avoid divisions by zero
         self.total_active_balance_increments = @max(1, total_active_balance_increments);
         self.sync_participant_reward = computeSyncParticipantReward(self.total_active_balance_increments);
         const sync_participant_reward_f64: f64 = @floatFromInt(self.sync_participant_reward);
         self.sync_proposer_reward = @intFromFloat(std.math.floor(sync_participant_reward_f64 * proposer_weight_factor));
-        self.base_reward_per_increment = computeBaseRewardPerIncrement(if (comptime fork.gte(.izar))
-            @max(1, total_active_stake_increments)
-        else
-            self.total_active_balance_increments);
+        self.base_reward_per_increment = computeBaseRewardPerIncrement(@max(1, total_active_stake_increments));
 
         // Not kept from Izar on, see `hasTargetUnslashedBalances`
         self.previous_target_unslashed_balance_increments = 0;

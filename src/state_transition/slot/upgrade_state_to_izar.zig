@@ -40,7 +40,6 @@ const getBlockRootAtSlot = @import("../utils/block_root.zig").getBlockRootAtSlot
 const initializePtcWindow = @import("../utils/gloas.zig").initializePtcWindow;
 const validator_utils = @import("../utils/validator.zig");
 const getMaxEffectiveBalance = validator_utils.getMaxEffectiveBalance;
-const isActiveValidator = validator_utils.isActiveValidator;
 const isSweepThresholdInRange = validator_utils.isSweepThresholdInRange;
 const getWithdrawalAddress = validator_utils.getWithdrawalAddress;
 const hasWithdrawalAddress = validator_utils.hasWithdrawalAddress;
@@ -84,10 +83,10 @@ pub fn upgradeStateToIzar(
     const delay = config.chain.UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY;
     const legacy_withdrawable_epoch = std.math.add(u64, epoch, delay) catch
         try Diagnostics.fail(diag, error.Overflow, "epoch={d} unregistered_validator_withdrawability_delay={d}", .{ epoch, delay });
-    var validators = try ValidatorUpgrade.init(allocator, heze_state, epoch, finalized_slot);
+    var validators = try ValidatorUpgrade.init(allocator, io, heze_state, epoch, finalized_slot);
     defer validators.deinit();
     try validators.applyConsolidations(heze_state);
-    const builder_payment_quorum = validators.builderPaymentQuorum();
+    const builder_payment_quorum = builderPaymentQuorum(epoch_cache);
     const upgraded_validators = try validators.upgraded(io, legacy_withdrawable_epoch);
     defer allocator.free(upgraded_validators);
     try validators.writeTo(&state, upgraded_validators);
@@ -100,24 +99,27 @@ pub fn upgradeStateToIzar(
     try state.commit();
     observeStep(io, .pending_deposits, &step_started);
 
-    {
-        const records = try state.validatorsPtrSlice(allocator);
-        defer allocator.free(records);
-        try epoch_cache.pubkey_cache.addXmssPubkeys(io, records);
-    }
+    // The records in one array are much faster to read than those in the tree
+    try epoch_cache.pubkey_cache.addXmssPubkeys(io, upgraded_validators);
     observeStep(io, .pubkeys, &step_started);
 
+    const current_candidates = try attestingCandidates(allocator, upgraded_validators, epoch);
+    defer allocator.free(current_candidates);
+    const next_candidates = try attestingCandidates(allocator, upgraded_validators, epoch + 1);
+    defer allocator.free(next_candidates);
+    const candidates: [2][]const u32 = .{ current_candidates, next_candidates };
+
     try epoch_cache.dropSyncCommittees();
-    try attesting_set.initializeAttestingSets(allocator, config, &state, epoch);
+    try attesting_set.initializeAttestingSets(allocator, config, &state, epoch, upgraded_validators, &candidates);
     try state.commit();
-    try epoch_cache.resetActiveValidators(.izar, io, &state);
+    try epoch_cache.resetActiveValidators(io, &state, upgraded_validators);
     // The shuffling of the upgrade epoch is decided by the last block before it, see `calculateDecisionRoot`.
     // An upgrade at genesis keeps the anchor root.
     if (epoch > GENESIS_EPOCH) {
         epoch_cache.current_decision_root = (try getBlockRootAtSlot(.izar, &state, computeStartSlotAtEpoch(epoch) - 1, null)).*;
     }
     observeStep(io, .epoch_cache, &step_started);
-    try resetProposerLookahead(allocator, io, epoch_cache, &state, diag);
+    try resetProposerLookahead(io, epoch_cache, &state, &candidates, diag);
     observeStep(io, .proposer_lookahead, &step_started);
     try resetPtcWindow(allocator, io, epoch_cache, heze_state, &state, diag);
     try state.commit();
@@ -160,11 +162,11 @@ const ValidatorUpgrade = struct {
     balances: []u64,
     max_effective_balances: []u64,
     /// Validators whose upgraded key is the one derived from their BLS public key, see `is_legacy_validator`
-    legacy: std.DynamicBitSetUnmanaged,
+    legacy: []bool,
     /// Sources and targets of a consolidation that moved balance
     moved: std.DynamicBitSetUnmanaged,
 
-    fn init(allocator: Allocator, heze_state: *BeaconState(.heze), epoch: Epoch, finalized_slot: Slot) !ValidatorUpgrade {
+    fn init(allocator: Allocator, io: std.Io, heze_state: *BeaconState(.heze), epoch: Epoch, finalized_slot: Slot) !ValidatorUpgrade {
         const validators = try heze_state.validatorsPtrSlice(allocator);
         errdefer allocator.free(validators);
         var registrations_view = try heze_state.inner.get("validator_pq_registrations");
@@ -184,24 +186,12 @@ const ValidatorUpgrade = struct {
 
         const max_effective_balances = try allocator.alloc(u64, validators.len);
         errdefer allocator.free(max_effective_balances);
-        var legacy = try std.DynamicBitSetUnmanaged.initFull(allocator, validators.len);
-        errdefer legacy.deinit(allocator);
-        for (validators, registration_of, max_effective_balances, 0..) |validator, position, *max_effective_balance, index| {
-            max_effective_balance.* = getMaxEffectiveBalance(&validator.withdrawal_credentials);
-            if (position == no_registration) continue;
-            const registration = &registrations[position];
-            const registered_threshold = @as(u64, registration.sweep_threshold) * increment;
-            if (isSweepThresholdInRange(registered_threshold)) max_effective_balance.* = registered_threshold;
-            // A threshold below the effective balance would withdraw counted stake without churn
-            max_effective_balance.* = @max(max_effective_balance.*, validator.effective_balance);
+        const legacy = try allocator.alloc(bool, validators.len);
+        errdefer allocator.free(legacy);
+        var moved = try std.DynamicBitSetUnmanaged.initEmpty(allocator, validators.len);
+        errdefer moved.deinit(allocator);
 
-            const pubkey = registration.pq_data[0..40];
-            if (izar.isLegacyDigestShape(pubkey) and std.mem.eql(u8, pubkey, &izar.computeLegacyXmssPubkey(&validator.pubkey))) continue;
-            legacy.unset(index);
-        }
-        const moved = try std.DynamicBitSetUnmanaged.initEmpty(allocator, validators.len);
-
-        return .{
+        const self: ValidatorUpgrade = .{
             .allocator = allocator,
             .epoch = epoch,
             .validators = validators,
@@ -214,6 +204,30 @@ const ValidatorUpgrade = struct {
             .legacy = legacy,
             .moved = moved,
         };
+        try validator_chunks.run(io, validators.len, &self, applyRegistrations);
+        return self;
+    }
+
+    /// Fills `max_effective_balances` and `legacy`
+    fn applyRegistrations(upgrade: *const ValidatorUpgrade, chunk: validator_chunks.Chunk) void {
+        const self = upgrade.*;
+        for (chunk.start..chunk.end) |index| {
+            const validator = self.validators[index];
+            var max_effective_balance = getMaxEffectiveBalance(&validator.withdrawal_credentials);
+            var is_legacy = true;
+            if (self.registration_of[index] != no_registration) {
+                const registration = &self.registrations[self.registration_of[index]];
+                const registered_threshold = @as(u64, registration.sweep_threshold) * increment;
+                if (isSweepThresholdInRange(registered_threshold)) max_effective_balance = registered_threshold;
+                // A threshold below the effective balance would withdraw counted stake without churn
+                max_effective_balance = @max(max_effective_balance, validator.effective_balance);
+
+                const pubkey = registration.pq_data[0..40];
+                is_legacy = izar.isLegacyDigestShape(pubkey) and std.mem.eql(u8, pubkey, &izar.computeLegacyXmssPubkey(&validator.pubkey));
+            }
+            self.max_effective_balances[index] = max_effective_balance;
+            self.legacy[index] = is_legacy;
+        }
     }
 
     fn deinit(self: *ValidatorUpgrade) void {
@@ -223,7 +237,7 @@ const ValidatorUpgrade = struct {
         self.allocator.free(self.pending_partial_withdrawals);
         self.allocator.free(self.balances);
         self.allocator.free(self.max_effective_balances);
-        self.legacy.deinit(self.allocator);
+        self.allocator.free(self.legacy);
         self.moved.deinit(self.allocator);
     }
 
@@ -263,7 +277,7 @@ const ValidatorUpgrade = struct {
         if (self.validators[source].slashed) return;
         // An exiting target would make the consolidated stake withdrawable
         if (self.validators[target].exit_epoch != c.FAR_FUTURE_EPOCH) return;
-        if (self.legacy.isSet(target)) return;
+        if (self.legacy[target]) return;
 
         const capacity = self.max_effective_balances[target] -| self.balances[target];
         const unlocked = self.balances[source] -| (locked_balances.get(source_index) orelse 0);
@@ -273,17 +287,6 @@ const ValidatorUpgrade = struct {
         self.balances[target] += amount;
         self.moved.set(source);
         self.moved.set(target);
-    }
-
-    /// `get_builder_payment_quorum_threshold` of the Heze state
-    fn builderPaymentQuorum(self: *const ValidatorUpgrade) u64 {
-        var total_active_balance: u64 = 0;
-        for (self.validators) |validator| {
-            if (!isActiveValidator(validator, self.epoch)) continue;
-            total_active_balance += validator.effective_balance;
-        }
-        const per_slot = @max(increment, total_active_balance) / preset.SLOTS_PER_EPOCH;
-        return per_slot * c.BUILDER_PAYMENT_THRESHOLD_NUMERATOR / c.BUILDER_PAYMENT_THRESHOLD_DENOMINATOR;
     }
 
     /// Owned by the caller
@@ -337,7 +340,7 @@ const ValidatorUpgrade = struct {
 
         // `initiate_legacy_validator_exits`: no churn is consumed, the validator could not attest while it waits in
         // the exit queue. A slashed validator keeps its epochs, its correlation penalty is applied relative to them
-        if (!self.legacy.isSet(index) or pre.slashed or pre.withdrawable_epoch < self.epoch) return;
+        if (!self.legacy[index] or pre.slashed or pre.withdrawable_epoch < self.epoch) return;
         if (pre.exit_epoch == c.FAR_FUTURE_EPOCH) {
             validator.exit_epoch = self.epoch;
             validator.withdrawable_epoch = legacy_withdrawable_epoch;
@@ -367,7 +370,7 @@ const ValidatorUpgrade = struct {
         var withdrawals: ct.izar.PendingPartialWithdrawals.Type = try .initCapacity(self.allocator, self.pending_partial_withdrawals.len);
         defer withdrawals.deinit(self.allocator);
         for (self.pending_partial_withdrawals) |withdrawal| {
-            if (!self.legacy.isSet(@intCast(withdrawal.validator_index))) withdrawals.appendAssumeCapacity(withdrawal);
+            if (!self.legacy[@intCast(withdrawal.validator_index)]) withdrawals.appendAssumeCapacity(withdrawal);
         }
         if (withdrawals.items.len < self.pending_partial_withdrawals.len) try state.inner.setValue("pending_partial_withdrawals", &withdrawals);
     }
@@ -394,6 +397,23 @@ fn eligibleRegistrations(
         registration_of[index] = @intCast(position);
     }
     return registration_of;
+}
+
+/// `get_builder_payment_quorum_threshold` of the Heze state, whose epoch transition left its total active balance in
+/// the cache
+fn builderPaymentQuorum(epoch_cache: *const EpochCache) u64 {
+    const per_slot = epoch_cache.total_active_balance_increments * increment / preset.SLOTS_PER_EPOCH;
+    return per_slot * c.BUILDER_PAYMENT_THRESHOLD_NUMERATOR / c.BUILDER_PAYMENT_THRESHOLD_DENOMINATOR;
+}
+
+/// `get_attesting_candidates`, in index order. Owned by the caller
+fn attestingCandidates(allocator: Allocator, validators: []const ct.izar.Validator.Type, epoch: Epoch) ![]u32 {
+    var candidates: std.ArrayList(u32) = .empty;
+    errdefer candidates.deinit(allocator);
+    for (validators, 0..) |*validator, index| {
+        if (attesting_set.isAttestingCandidate(validator, epoch)) try candidates.append(allocator, @intCast(index));
+    }
+    return candidates.toOwnedSlice(allocator);
 }
 
 fn upgradeBuilders(
@@ -485,28 +505,17 @@ fn upgradePendingDeposits(
 }
 
 fn resetProposerLookahead(
-    allocator: Allocator,
     io: std.Io,
     epoch_cache: *const EpochCache,
     state: *BeaconState(.izar),
+    candidates: *const [preset.MIN_SEED_LOOKAHEAD + 1][]const u32,
     diag: ?*Diagnostics,
 ) !void {
-    const validators = try state.validatorsPtrSlice(allocator);
-    defer allocator.free(validators);
-    const eligible = try allocator.alloc(u32, validators.len);
-    defer allocator.free(eligible);
-
     var proposer_lookahead: [ct.fulu.ProposerLookahead.length]u64 = undefined;
-    for (0..preset.MIN_SEED_LOOKAHEAD + 1) |i| {
+    // Proposers are drawn from the attesting candidates, not from the attesting set
+    for (candidates, 0..) |eligible, i| {
         const epoch = epoch_cache.epoch + i;
-        // Proposers are drawn from the attesting candidates, not from the attesting set
-        var eligible_len: usize = 0;
-        for (validators, 0..) |validator, index| {
-            if (!attesting_set.isAttestingCandidate(validator, epoch)) continue;
-            eligible[eligible_len] = @intCast(index);
-            eligible_len += 1;
-        }
-        if (eligible_len == 0) try Diagnostics.fail(diag, error.NoEligibleProposer, "epoch={d}", .{epoch});
+        if (eligible.len == 0) try Diagnostics.fail(diag, error.NoEligibleProposer, "epoch={d}", .{epoch});
 
         var seed: [32]u8 = undefined;
         try getSeed(.izar, state, epoch, c.DOMAIN_BEACON_PROPOSER, &seed);
@@ -515,7 +524,7 @@ fn resetProposerLookahead(
             io,
             seed,
             epoch,
-            eligible[0..eligible_len],
+            eligible,
             epoch_cache.getEffectiveBalanceIncrements(),
             proposer_lookahead[i * preset.SLOTS_PER_EPOCH ..][0..preset.SLOTS_PER_EPOCH],
             diag,
