@@ -128,8 +128,24 @@ fn computeCoreIndicesAndUpdateChurn(
     // The target core is the top of the core and the non-exiting candidates
     var eligible: std.ArrayList(CoreRank) = .empty;
     defer eligible.deinit(allocator);
+    const bucket_count = preset.MAX_EFFECTIVE_BALANCE_IZAR / preset.EFFECTIVE_BALANCE_INCREMENT + 1;
+    var counts: [bucket_count]usize = @splat(0);
     for (validators, 0..) |*validator, index| {
         const is_entrant = isAttestingCandidate(validator, epoch) and validator.exit_epoch == c.FAR_FUTURE_EPOCH;
+        if (in_core.isSet(index) or is_entrant) {
+            counts[@intCast(validator.effective_balance / preset.EFFECTIVE_BALANCE_INCREMENT)] += 1;
+        }
+    }
+    // Keep every tie at the last seat, plus all incumbents for the churn calculation.
+    var cutoff: usize = bucket_count;
+    var seats: usize = @intCast(config.chain.CORE_SIZE);
+    while (cutoff > 0 and seats > 0) {
+        cutoff -= 1;
+        seats -|= counts[cutoff];
+    }
+    for (validators, 0..) |*validator, index| {
+        const is_entrant = validator.effective_balance / preset.EFFECTIVE_BALANCE_INCREMENT >= cutoff and
+            isAttestingCandidate(validator, epoch) and validator.exit_epoch == c.FAR_FUTURE_EPOCH;
         if (in_core.isSet(index) or is_entrant) {
             try eligible.append(allocator, CoreRank.compute(seed, index, validator.effective_balance));
         }
