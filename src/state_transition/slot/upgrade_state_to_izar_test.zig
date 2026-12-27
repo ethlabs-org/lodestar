@@ -15,6 +15,7 @@ const processSlots = @import("../state_transition.zig").processSlots;
 const calculateShufflingDecisionRoot = @import("../utils/epoch_shuffling.zig").calculateShufflingDecisionRoot;
 const deinitReusedEpochTransitionCache = @import("../cache/epoch_transition_cache.zig").deinitReusedEpochTransitionCache;
 const isPqPubkeyRegisteredByOther = @import("../utils/heze.zig").isPqPubkeyRegisteredByOther;
+const readAttestingSet = @import("../utils/attesting_set.zig").readAttestingSet;
 const izar = @import("../utils/izar.zig");
 const slashValidator = @import("../block/slash_validator.zig").slashValidator;
 const buildSlashingsCacheIfNeeded = @import("../cache/slashings_cache.zig").buildFromStateIfNeeded;
@@ -636,6 +637,75 @@ test "Izar epoch transition lowers an effective balance above the maximum of its
     target = try validators.get(target_index);
     try std.testing.expectEqual(2048 * eth, try target.get("effective_balance"));
     try std.testing.expectEqual(2048, fixture.cached.epoch_cache.getEffectiveBalanceIncrements().items[target_index]);
+}
+
+test "Izar attesting set update sees the ejections and balances of its own epoch transition" {
+    const allocator = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(allocator);
+    defer fixture.deinit();
+    try fixture.upgrade();
+    const ejected = 10;
+    const entrant = 11;
+    {
+        // Both leave the core, which has free seats, one at the ejection balance and one just above it
+        const state = fixture.cached.state.castToFork(.izar);
+        var sets = try state.inner.get("attesting_sets");
+        for ([_]u64{ upgrade_epoch, upgrade_epoch + 1 }) |epoch| {
+            var set = try readAttestingSet(allocator, state, epoch);
+            defer set.deinit(allocator);
+            var core: std.ArrayList(u64) = .empty;
+            defer core.deinit(allocator);
+            for (set.core) |index| {
+                if (index != ejected and index != entrant) try core.append(allocator, index);
+            }
+            const value: ct.izar.AttestingSet.Type = .{
+                .epoch = epoch,
+                .core = core,
+                .orbit = .fromOwnedSlice(set.orbit),
+                .orbit_candidate_count = set.orbit_candidate_count,
+            };
+            try sets.setValue(@intCast(epoch % preset.ATTESTING_SET_EPOCHS), &value);
+        }
+        const ejection_balance = fixture.config.chain.EJECTION_BALANCE;
+        var validators = try state.validators();
+        var balances = try state.balances();
+        for ([_]usize{ ejected, entrant }, [_]u64{ ejection_balance, ejection_balance + eth }) |index, effective_balance| {
+            var validator = try validators.get(index);
+            try validator.set("effective_balance", effective_balance);
+            try balances.set(index, 40 * eth);
+        }
+        try state.commit();
+    }
+    // The epoch cache of a loaded state follows the changes
+    const loaded = try fixture.load();
+    defer {
+        loaded.deinit();
+        fixture.allocator.destroy(loaded);
+    }
+    try processSlots(fixture.allocator, io, loaded, upgrade_slot + preset.SLOTS_PER_EPOCH, null, null);
+
+    const state = loaded.state.castToFork(.izar);
+    var validators = try state.validators();
+    for ([_]usize{ ejected, entrant }) |index| {
+        var validator = try validators.get(index);
+        try std.testing.expect(try validator.get("effective_balance") > 32 * eth);
+        try std.testing.expectEqual(index == ejected, try validator.get("exit_epoch") != c.FAR_FUTURE_EPOCH);
+    }
+    var set = try readAttestingSet(allocator, state, upgrade_epoch + 2);
+    defer set.deinit(allocator);
+    // The core is in rank order: the new balance puts the entrant ahead of the 32 ETH members
+    var others: usize = 0;
+    for (set.core) |index| {
+        if (index == entrant) break;
+        var validator = try validators.get(@intCast(index));
+        try std.testing.expect(try validator.get("effective_balance") > 32 * eth);
+        others += 1;
+    }
+    try std.testing.expect(others < set.core.len);
+    try std.testing.expect(std.mem.indexOfScalar(u64, set.core, ejected) == null);
+    // It is still active in that epoch, so the orbit draws from it
+    try std.testing.expect(set.isInOrbit(ejected));
 }
 
 test "Izar epoch transition lowers the effective balance of a validator that voted in the last Heze epoch" {
