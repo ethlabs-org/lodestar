@@ -17,7 +17,7 @@ const max_depth = @import("persistent_merkle_tree").max_depth;
 const preset = @import("preset").preset;
 const isCompoundingValidator = @import("../utils/validator.zig").isCompoundingValidator;
 
-/// Fields that EpochTransitionCache.init needs to know about one validator.
+/// Fields that EpochTransitionCache.init and processAttestingSetUpdate need to know about one validator.
 pub const ValidatorFields = struct {
     activation_eligibility_epoch: u64,
     activation_epoch: u64,

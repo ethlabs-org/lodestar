@@ -514,7 +514,11 @@ pub const EpochTransitionCache = struct {
     balances_buffer: []u64,
     /// Backed by balances_buffer, so allocator-taking methods are illegal on this list.
     balances: ?U64Array,
+    /// The validators active at the epoch after next, in index order. Epoch processing cannot
+    /// change them: an exit or activation that it starts takes effect later.
     next_shuffling_active_indices: []const u32,
+    /// this is borrowed from ReusedEpochTransitionCache, see `syncValidatorFields`
+    validator_flat_cache: *ValidatorFlatCache,
     next_shuffling: ?*EpochShufflingRc,
     shuffling_job: ?ShufflingJob,
     next_epoch_total_active_balance_by_increment: u64,
@@ -534,6 +538,15 @@ pub const EpochTransitionCache = struct {
 
     pub fn getEffectiveBalanceLimit(self: *const EpochTransitionCache, validator_index: usize) u64 {
         return @as(u64, self.effective_balance_limits.get(validator_index)) * preset.EFFECTIVE_BALANCE_INCREMENT;
+    }
+
+    /// The fields of all validators as epoch processing has left them so far. Reads only the
+    /// validators that changed since `init`. Valid until the next call.
+    pub fn syncValidatorFields(self: *EpochTransitionCache, comptime fork: ForkSeq, state: *BeaconState(fork)) !std.MultiArrayList(vfc.ValidatorFields).Slice {
+        var validators = try state.validators();
+        try validators.commit();
+        try self.validator_flat_cache.sync(@TypeOf(validators.*).SszType, validators.getRoot(), try validators.length());
+        return self.validator_flat_cache.fields.slice();
     }
 
     // this is the same to beforeProcessEpoch in typesript version
@@ -835,6 +848,7 @@ pub const EpochTransitionCache = struct {
             .indices_eligible_for_activation = indices_eligible_for_activation,
             .indices_to_eject = indices_to_eject,
             .next_shuffling_active_indices = next_shuffling_active_indices,
+            .validator_flat_cache = validator_flat_cache,
             .next_shuffling = null,
             .shuffling_job = null,
             // to be updated in processEffectiveBalanceUpdates

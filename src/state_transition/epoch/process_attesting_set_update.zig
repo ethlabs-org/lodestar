@@ -11,13 +11,10 @@ const EpochShufflingRc = @import("../utils/epoch_shuffling.zig").EpochShufflingR
 const computeEpochShufflingForFork = @import("../utils/epoch_shuffling.zig").computeEpochShufflingForFork;
 const getSeed = @import("../utils/seed.zig").getSeed;
 const getBalanceChurnLimit = @import("../utils/validator.zig").getBalanceChurnLimit;
-const isActiveValidator = @import("../utils/validator.zig").isActiveValidator;
 const isInInactivityLeak = @import("inactivity_leak.zig").isInInactivityLeak;
 const attesting_set = @import("../utils/attesting_set.zig");
 const CoreRank = attesting_set.CoreRank;
-const isAttestingCandidate = attesting_set.isAttestingCandidate;
-
-const Validator = ct.izar.Validator.Type;
+const ValidatorFields = std.MultiArrayList(@import("../cache/validator_flat_cache.zig").ValidatorFields).Slice;
 
 /// `process_attesting_set_update`: fixes the attesting set of the epoch after next, and the
 /// shuffling of that epoch, which the committees and the payload timeliness committees of the
@@ -33,15 +30,15 @@ pub fn processAttestingSetUpdate(
     const current_epoch = epoch_cache.epoch;
     const epoch = current_epoch + preset.MIN_SEED_LOOKAHEAD + 1;
 
-    var validators_view = try state.validators();
-    try validators_view.commit();
-    const validators = try validators_view.getAllReadonlyValues(allocator);
-    defer allocator.free(validators);
+    // Balances and exits have changed since the cache was made, who is active at `epoch` has not
+    const validators = try cache.syncValidatorFields(.izar, state);
+    const active_indices = cache.next_shuffling_active_indices;
+    const bits = validators.items(.bits);
 
     var seed: [32]u8 = undefined;
     try getSeed(.izar, state, epoch, c.DOMAIN_ORBIT, &seed);
 
-    const core = try computeCoreIndicesAndUpdateChurn(allocator, config, state, validators, &seed, current_epoch, epoch);
+    const core = try computeCoreIndicesAndUpdateChurn(allocator, config, state, validators, active_indices, &seed, current_epoch, epoch);
     defer allocator.free(core);
 
     var in_core = try std.DynamicBitSetUnmanaged.initEmpty(allocator, validators.len);
@@ -50,8 +47,8 @@ pub fn processAttestingSetUpdate(
 
     var orbit_candidates: std.ArrayList(u64) = .empty;
     defer orbit_candidates.deinit(allocator);
-    for (validators, 0..) |*validator, index| {
-        if (isAttestingCandidate(validator, epoch) and !in_core.isSet(index)) try orbit_candidates.append(allocator, index);
+    for (active_indices) |index| {
+        if (!bits[index].slashed and !in_core.isSet(index)) try orbit_candidates.append(allocator, index);
     }
     const orbit = try attesting_set.computeOrbitIndices(allocator, config.chain.ORBIT_SIZE, &seed, orbit_candidates.items);
     defer allocator.free(orbit);
@@ -90,11 +87,16 @@ fn computeCoreIndicesAndUpdateChurn(
     allocator: Allocator,
     config: *const BeaconConfig,
     state: *BeaconState(.izar),
-    validators: []const Validator,
+    validators: ValidatorFields,
+    active_indices: []const u32,
     seed: *const [32]u8,
     current_epoch: u64,
     epoch: u64,
 ) ![]u64 {
+    const effective_balances = validators.items(.effective_balance);
+    const activation_epochs = validators.items(.activation_epoch);
+    const exit_epochs = validators.items(.exit_epoch);
+    const bits = validators.items(.bits);
     var previous = try attesting_set.readAttestingSet(allocator, state, epoch - 1);
     defer previous.deinit(allocator);
 
@@ -104,7 +106,7 @@ fn computeCoreIndicesAndUpdateChurn(
     var core_count: usize = 0;
     for (previous.core) |index| {
         if (index >= validators.len) return error.InvalidAttestingSetIndex;
-        if (isActiveValidator(&validators[@intCast(index)], epoch)) {
+        if (activation_epochs[@intCast(index)] <= epoch and epoch < exit_epochs[@intCast(index)]) {
             in_core.set(@intCast(index));
             core_count += 1;
         }
@@ -123,15 +125,15 @@ fn computeCoreIndicesAndUpdateChurn(
         return core;
     }
 
-    var budget = try state.inner.get("core_entry_balance") + try coreEntryChurnLimit(allocator, config, state, validators, current_epoch);
+    var budget = try state.inner.get("core_entry_balance") + try coreEntryChurnLimit(allocator, config, state, effective_balances, current_epoch);
 
     // The target core is the top of the core and the non-exiting candidates
     var eligible: std.ArrayList(CoreRank) = .empty;
     defer eligible.deinit(allocator);
-    for (validators, 0..) |*validator, index| {
-        const is_entrant = isAttestingCandidate(validator, epoch) and validator.exit_epoch == c.FAR_FUTURE_EPOCH;
+    for (active_indices) |index| {
+        const is_entrant = !bits[index].slashed and exit_epochs[index] == c.FAR_FUTURE_EPOCH;
         if (in_core.isSet(index) or is_entrant) {
-            try eligible.append(allocator, CoreRank.compute(seed, index, validator.effective_balance));
+            try eligible.append(allocator, CoreRank.compute(seed, index, effective_balances[index]));
         }
     }
     std.mem.sortUnstable(CoreRank, eligible.items, {}, CoreRank.lessThan);
@@ -155,9 +157,9 @@ fn computeCoreIndicesAndUpdateChurn(
         if (in_core.isSet(@intCast(rank.index))) continue;
         // Each entrant takes a free seat or displaces the lowest-ranked core validator, which
         // counts twice
-        var cost = validators[@intCast(rank.index)].effective_balance;
+        var cost = effective_balances[@intCast(rank.index)];
         const displaces = staying.items.len + admitted.items.len >= config.chain.CORE_SIZE;
-        if (displaces) cost += 2 * validators[@intCast(staying.items[staying.items.len - 1].index)].effective_balance;
+        if (displaces) cost += 2 * effective_balances[@intCast(staying.items[staying.items.len - 1].index)];
         if (cost > budget) break;
         if (displaces) _ = staying.pop();
         try admitted.append(allocator, rank);
@@ -184,7 +186,7 @@ fn coreEntryChurnLimit(
     allocator: Allocator,
     config: *const BeaconConfig,
     state: *BeaconState(.izar),
-    validators: []const Validator,
+    effective_balances: []const u64,
     current_epoch: u64,
 ) !u64 {
     var current = try attesting_set.readAttestingSet(allocator, state, current_epoch);
@@ -192,8 +194,8 @@ fn coreEntryChurnLimit(
     var total_increments: u64 = 0;
     for ([_][]const u64{ current.core, current.orbit }) |indices| {
         for (indices) |index| {
-            if (index >= validators.len) return error.InvalidAttestingSetIndex;
-            total_increments += validators[@intCast(index)].effective_balance / preset.EFFECTIVE_BALANCE_INCREMENT;
+            if (index >= effective_balances.len) return error.InvalidAttestingSetIndex;
+            total_increments += effective_balances[@intCast(index)] / preset.EFFECTIVE_BALANCE_INCREMENT;
         }
     }
     return getBalanceChurnLimit(@max(1, total_increments), config.chain.CHURN_LIMIT_QUOTIENT_GLOAS, config.chain.MIN_PER_EPOCH_CHURN_LIMIT_ELECTRA);
