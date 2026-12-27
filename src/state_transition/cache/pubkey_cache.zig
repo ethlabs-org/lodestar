@@ -203,8 +203,8 @@ pub const PubkeyCache = struct {
         return @intCast(index);
     }
 
-    /// Add the XMSS public keys of all validators of an Izar state.
-    pub fn addXmssPubkeys(self: *PubkeyCache, io: std.Io, validators: []const *const types.izar.Validator.Type) !void {
+    /// Add the XMSS public keys of all validators of an Izar state, a slice of records or of pointers to them.
+    pub fn addXmssPubkeys(self: *PubkeyCache, io: std.Io, validators: anytype) !void {
         try validateCapacity(validators.len);
         try self.lock.lock(io);
         defer self.lock.unlock(io);

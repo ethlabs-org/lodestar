@@ -553,6 +553,9 @@ test "resetActiveValidators leaves a usable epoch cache when an allocation fails
     const active_count = epoch_cache.current_shuffling.get().active_indices.len;
     const allocator = epoch_cache.allocator;
     defer epoch_cache.allocator = allocator;
+    const state = fixture.cached.state.castToFork(.izar);
+    const validators = try state.validatorsSlice(allocator);
+    defer allocator.free(validators);
 
     // The shufflings of the successful call keep this allocator until the fixture is freed
     var failing: std.testing.FailingAllocator = undefined;
@@ -560,7 +563,7 @@ test "resetActiveValidators leaves a usable epoch cache when an allocation fails
     while (true) : (failures += 1) {
         failing = .init(allocator, .{ .fail_index = failures });
         epoch_cache.allocator = failing.allocator();
-        const result = epoch_cache.resetActiveValidators(.izar, io, fixture.cached.state.castToFork(.izar));
+        const result = epoch_cache.resetActiveValidators(io, state, validators);
         epoch_cache.allocator = allocator;
         try std.testing.expectEqual(active_count, epoch_cache.current_shuffling.get().active_indices.len);
         if (result) |_| break else |err| try std.testing.expectEqual(error.OutOfMemory, err);
