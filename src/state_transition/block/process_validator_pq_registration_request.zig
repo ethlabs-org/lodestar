@@ -12,6 +12,7 @@ const c = @import("constants");
 const ct = @import("consensus_types");
 const preset = @import("preset").preset;
 const izar = @import("../utils/izar.zig");
+const computeEpochAtSlot = @import("../utils/epoch.zig").computeEpochAtSlot;
 const hasExecutionWithdrawalCredential = @import("../utils/electra.zig").hasExecutionWithdrawalCredential;
 const isActiveValidatorView = @import("../utils/validator.zig").isActiveValidatorView;
 
@@ -91,6 +92,7 @@ pub fn processLateRegistrationRequests(
         try validators.getValue(@intCast(validator_index), &validator);
         if (!std.mem.eql(u8, &validator.execution_address, &request.source_address)) continue;
         if (validator.slashed) continue;
+        if (computeEpochAtSlot(try state.slot()) >= validator.withdrawable_epoch) continue;
         var balances = try state.balances();
         const balance = try balances.get(@intCast(validator_index));
         if (balance < preset.MIN_ACTIVATION_BALANCE) continue;

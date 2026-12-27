@@ -141,22 +141,20 @@ test "a late registration moves the balance of an unregistered validator to a pe
     try std.testing.expectEqual(preset.MAX_EFFECTIVE_BALANCE_IZAR, (try getValidator(cached, validator_count + 2)).max_effective_balance);
 }
 
-test "every validator without a registration that counts can register late until it is paid out" {
+test "every validator without a registration that counts can register late until it is withdrawable" {
     var fixture: Fixture = undefined;
     try fixture.init(allocator);
     defer fixture.deinit();
     const cached = fixture.cached;
-    // Already withdrawable before the fork, but not swept yet
     const heze_state = cached.state.castToFork(.heze);
-    var heze_validators = try heze_state.validators();
-    var exited = try heze_validators.get(upgrade_test.exited_index);
-    try exited.set("withdrawable_epoch", upgrade_epoch - 1);
     var balances = try heze_state.balances();
     try balances.set(upgrade_test.exited_index, 33 * eth);
     try cached.state.commit();
     try fixture.upgrade();
 
-    try std.testing.expectEqual(upgrade_epoch - 1, (try getValidator(cached, upgrade_test.exited_index)).withdrawable_epoch);
+    // The upgrade sets the withdrawable epoch of an unregistered validator to the upgrade epoch plus the delay
+    const delay = fixture.config.chain.UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY;
+    try std.testing.expectEqual(upgrade_epoch + delay, (try getValidator(cached, upgrade_test.exited_index)).withdrawable_epoch);
     try std.testing.expectEqual(upgrade_epoch, (try getValidator(cached, upgrade_test.exiting_index)).exit_epoch);
     const indices = [_]usize{ upgrade_test.exited_index, upgrade_test.exiting_index, unfinalized_index, overwritten_index };
     var requests: [indices.len]Request = undefined;
@@ -174,6 +172,35 @@ test "every validator without a registration that counts can register late until
         try std.testing.expectEqual(validator.exit_epoch, old.exit_epoch);
         try std.testing.expectEqual(validator.withdrawable_epoch, old.withdrawable_epoch);
     }
+}
+
+test "a validator withdrawable from the upgrade epoch on cannot register late" {
+    var fixture: Fixture = undefined;
+    try fixture.init(allocator);
+    defer fixture.deinit();
+    const cached = fixture.cached;
+    try fixture.upgrade();
+    // Set after the upgrade, which rewrites the withdrawable epoch of unregistered validators
+    var validators = try cached.state.castToFork(.izar).validators();
+    var exited = try validators.get(upgrade_test.exited_index);
+    try exited.set("withdrawable_epoch", upgrade_epoch);
+    try cached.state.commit();
+
+    try std.testing.expectEqual(upgrade_epoch, (try getValidator(cached, upgrade_test.exited_index)).withdrawable_epoch);
+    const unchanged = try stateRoot(cached);
+    try process(cached, &.{blsRequest(&fixture, upgrade_test.exited_index, 900, 8192)});
+    try std.testing.expectEqual(unchanged, try stateRoot(cached));
+
+    // One epoch earlier the same request counts
+    var later = try cached.state.castToFork(.izar).validators();
+    var still_counted = try later.get(upgrade_test.exited_index);
+    try still_counted.set("withdrawable_epoch", upgrade_epoch + 1);
+    try cached.state.commit();
+    try process(cached, &.{blsRequest(&fixture, upgrade_test.exited_index, 900, 8192)});
+    try std.testing.expectEqual(0, try getBalance(cached, upgrade_test.exited_index));
+    const deposits = try queue(cached);
+    defer allocator.free(deposits);
+    try std.testing.expectEqual(1, deposits.len);
 }
 
 test "the first valid request of a payload wins its key, an ignored one does not reserve it" {
