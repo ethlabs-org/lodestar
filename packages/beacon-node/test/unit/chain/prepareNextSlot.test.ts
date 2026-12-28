@@ -1,9 +1,9 @@
 import {Mock, MockInstance, afterEach, beforeEach, describe, expect, it, vi} from "vitest";
 import {routes} from "@lodestar/api";
-import {createBeaconConfig} from "@lodestar/config";
+import {createBeaconConfig, createChainForkConfig} from "@lodestar/config";
 import {config} from "@lodestar/config/default";
 import {getConfig} from "@lodestar/config/test-utils";
-import {ProtoBlock} from "@lodestar/fork-choice";
+import {ProtoBlock, PtcQuorumEvent} from "@lodestar/fork-choice";
 import {pubkeyCache} from "@lodestar/native/pubkeys";
 import {ForkName, SLOTS_PER_EPOCH, XMSS_PUBKEY_SIZE} from "@lodestar/params";
 import {BeaconStateGloas, BeaconStateView, createCachedBeaconState} from "@lodestar/state-transition";
@@ -204,6 +204,208 @@ describe("PrepareNextSlot scheduler", () => {
       spy.mock.calls[0][0].data.payloadAttributes
     );
     expect(loggerStub.error).not.toHaveBeenCalled();
+  });
+
+  describe("izar - prepares the upgrade again on a late head", () => {
+    /** A scheduler that prepared head `a` in the last slot before the fork */
+    const init = async () => {
+      const controller = new AbortController();
+      const upgradeEpoch = 2;
+      const izarConfig = createChainForkConfig({...getConfig(ForkName.heze), IZAR_FORK_EPOCH: upgradeEpoch});
+      // The upgrade itself is not run here, a Gloas state has all that the scheduler reads
+      vi.spyOn(izarConfig, "getForkName").mockReturnValue(ForkName.gloas);
+      const gloasConfig = createBeaconConfig(getConfig(ForkName.gloas), new Uint8Array(32));
+      const clockSlot = upgradeEpoch * SLOTS_PER_EPOCH - 1;
+      vi.setSystemTime(clockSlot * izarConfig.SLOT_DURATION_MS);
+      const [a, b, c] = [1, 2, 3].map(
+        (i) =>
+          ({
+            ...zeroProtoBlock,
+            slot: clockSlot - 1,
+            blockRoot: toRootHex(new Uint8Array(32).fill(i)),
+            executionPayloadBlockHash: zeroProtoBlock.blockRoot,
+            executionPayloadGasLimit: 30_000_000,
+          }) as ProtoBlock
+      );
+      const setHead = (head: ProtoBlock): void => {
+        chainStub.recomputeForkChoiceHead.mockReturnValue(head);
+        chainStub.predictProposerHead.mockReturnValue(head);
+        forkChoiceStub.getHead.mockReturnValue(head);
+        chainStub.emitter.emit(
+          routes.events.EventType.head,
+          {} as routes.events.EventData[routes.events.EventType.head]
+        );
+      };
+      forkChoiceStub.getConfirmedBlock.mockReturnValue(a);
+      forkChoiceStub.getFinalizedBlock.mockReturnValue(a);
+      forkChoiceStub.getFinalizedCheckpoint.mockReturnValue({epoch: 0, root: new Uint8Array(32), rootHex: a.blockRoot});
+      forkChoiceStub.getBlockHexDefaultStatus.mockReturnValue(null);
+      forkChoiceStub.getBlockHexAndBlockHash.mockReturnValue(a);
+      beaconProposerCacheStub.has.mockReturnValue(true);
+      beaconProposerCacheStub.getOrDefault.mockReturnValue("0x fee recipient address");
+      (executionEngineStub as unknown as {payloadIdCache: PayloadIdCache}).payloadIdCache = new PayloadIdCache();
+      const requests: {root: string; resolve: () => void}[] = [];
+      regenStub.getBlockSlotState.mockImplementation(
+        (block) =>
+          new Promise((resolve) => {
+            const state = new BeaconStateView(
+              createCachedBeaconState(generateState({slot: clockSlot}, gloasConfig, true), {
+                config: gloasConfig,
+                pubkeyCache,
+              })
+            );
+            vi.spyOn(state, "getBeaconProposer").mockReturnValue(proposerIndex);
+            requests.push({root: block.blockRoot, resolve: () => resolve(state)});
+          })
+      );
+      const requested = (): string[] => requests.map(({root}) => root);
+      const attributes = vi.fn();
+      chainStub.emitter.on(routes.events.EventType.payloadAttributes, attributes);
+      const headListeners = chainStub.emitter.listenerCount(routes.events.EventType.head);
+      const izarScheduler = new PrepareNextSlotScheduler(chainStub, izarConfig, null, loggerStub, controller.signal);
+      const computeStateHashTreeRoot = vi.spyOn(izarScheduler, "computeStateHashTreeRoot");
+
+      setHead(a);
+      void izarScheduler.prepareForNextSlot(clockSlot);
+      await vi.advanceTimersByTimeAsync(9000);
+      requests[0].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot]);
+      expect(attributes).toHaveBeenCalledTimes(1);
+      return {
+        izarScheduler,
+        controller,
+        clockSlot,
+        heads: [a, b, c],
+        setHead,
+        requests,
+        requested,
+        attributes,
+        computeStateHashTreeRoot,
+        headListeners,
+      };
+    };
+
+    it("on the latest one, once and only before the fork slot", async () => {
+      const {
+        izarScheduler,
+        clockSlot,
+        heads: [a, b, c],
+        setHead,
+        requests,
+        requested,
+        attributes,
+        computeStateHashTreeRoot,
+        headListeners,
+      } = await init();
+      expect(computeStateHashTreeRoot).toHaveBeenCalledTimes(1);
+      // Hashing blocks the main thread, so the request of a proposer to its engine goes first
+      expect(executionEngineStub.notifyForkchoiceUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+        computeStateHashTreeRoot.mock.invocationCallOrder[0]
+      );
+
+      // Back on the prepared head before a run started
+      setHead(b);
+      setHead(a);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot]);
+
+      // Another head and a PTC verdict during a run
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      setHead(c);
+      chainStub.emitter.emit(ChainEvent.forkChoicePtcQuorum, {slot: clockSlot} as PtcQuorumEvent);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot]);
+      requests[1].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot, c.blockRoot]);
+
+      // The state is ready only after the fork slot started
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(chainStub.clock.currentSlot).toBe(clockSlot + 1);
+      void izarScheduler.prepareForNextSlot(clockSlot + 1);
+      requests[2].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(attributes).toHaveBeenCalledTimes(1);
+      expect(executionEngineStub.notifyForkchoiceUpdate).toHaveBeenCalledTimes(1);
+      expect(computeStateHashTreeRoot).toHaveBeenCalledTimes(1);
+      expect(chainStub.emitter.listenerCount(routes.events.EventType.head)).toBe(headListeners);
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot, c.blockRoot]);
+      expect(loggerStub.error).not.toHaveBeenCalled();
+    });
+
+    it("without payload attributes for a head that changed while its parent payload was read", async () => {
+      const {clockSlot, heads, setHead, requests, attributes} = await init();
+      const [a, b, c] = heads;
+      let resolveParentRequests = (): void => {};
+      chainStub.getParentExecutionRequests.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveParentRequests = () => resolve(ssz.gloas.ExecutionRequests.defaultValue());
+          })
+      );
+      forkChoiceStub.shouldBuildOnFull.mockImplementation((head) => head.blockRoot === b.blockRoot);
+
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      requests[1].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(chainStub.getParentExecutionRequests).toHaveBeenCalledTimes(1);
+      setHead(c);
+      resolveParentRequests();
+      await vi.advanceTimersByTimeAsync(10);
+      requests[2].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(chainStub.clock.currentSlot).toBe(clockSlot);
+      expect(attributes.mock.calls.map(([{data}]) => toRootHex(data.parentBlockRoot))).toEqual([
+        a.blockRoot,
+        c.blockRoot,
+      ]);
+      expect(loggerStub.error).not.toHaveBeenCalled();
+    });
+
+    it("without anything left of a run that hangs into the fork slot", async () => {
+      const {izarScheduler, clockSlot, heads, setHead, requests, requested, attributes} = await init();
+      const [a, b] = heads;
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      chainStub.emitter.emit(ChainEvent.forkChoicePtcQuorum, {slot: clockSlot} as PtcQuorumEvent);
+      await vi.advanceTimersByTimeAsync(3000);
+      const forkSlot = clockSlot + 1;
+      expect(chainStub.clock.currentSlot).toBe(forkSlot);
+      const reprepare = vi.spyOn(izarScheduler as unknown as {reprepare: () => Promise<void>}, "reprepare");
+
+      // The scheduled run of the fork slot has another state to wait for
+      void izarScheduler.prepareForNextSlot(forkSlot);
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot, b.blockRoot]);
+      requests[2].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(attributes).toHaveBeenCalledTimes(2);
+      requests[1].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(attributes).toHaveBeenCalledTimes(2);
+      expect(reprepare).not.toHaveBeenCalled();
+    });
+
+    it("not after an abort", async () => {
+      const {controller, heads, setHead, requests, requested, attributes, headListeners} = await init();
+      const [a, b, c] = heads;
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      setHead(c);
+      controller.abort();
+      requests[1].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      setHead(a);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot]);
+      expect(attributes).toHaveBeenCalledTimes(1);
+      expect(chainStub.emitter.listenerCount(routes.events.EventType.head)).toBe(headListeners);
+    });
   });
 
   it("gloas - should emit payload attributes with the forkchoice hashes sent to the execution layer", async () => {
