@@ -13,7 +13,7 @@ pub const VrfRoot = [40]u8;
 /// Precedes an XMSS public key in the 48 bytes of a deposit or request. No compressed BLS public key starts with it
 const xmss_deposit_prefix: [8]u8 = @splat(0);
 
-const LegacyDomain = enum(u8) { vrf_root = 1, deposit_pubkey = 2 };
+const legacy_deposit_pubkey_domain: u8 = 2;
 
 pub fn padXmssPubkey(xmss_pubkey: *const XmssPubkey) BLSPubkey {
     return xmss_deposit_prefix ++ xmss_pubkey.*;
@@ -28,31 +28,22 @@ pub fn requestPubkey(comptime fork: ForkSeq, pubkey: anytype) BLSPubkey {
     return if (comptime fork.gte(.izar)) padXmssPubkey(pubkey) else pubkey.*;
 }
 
-/// The digest of `input` and `domain`, followed by 8 zero bytes
-fn hashLegacy(input: anytype, domain: LegacyDomain) [40]u8 {
-    var out: [40]u8 = @splat(0);
-    Keccak256.hash(input ++ [_]u8{@backingInt(domain)}, out[0..32], .{});
-    return out;
-}
-
 /// XMSS public key that a deposit naming `pubkey` is for. A deposit made for a BLS public key creates a validator or
 /// builder that nobody can sign for, which is exited at once to refund the withdrawal credentials
 pub fn computeDepositPubkey(pubkey: *const BLSPubkey, withdrawal_credentials: *const [32]u8) XmssPubkey {
     if (!isLegacyPubkey(pubkey)) return pubkey[8..48].*;
-    return hashLegacy(pubkey ++ withdrawal_credentials.*, .deposit_pubkey);
+    var out: XmssPubkey = @splat(0);
+    Keccak256.hash(pubkey ++ withdrawal_credentials.* ++ [_]u8{legacy_deposit_pubkey_domain}, out[0..32], .{});
+    return out;
 }
 
 pub fn computeDepositVrfRoot(pubkey: *const BLSPubkey, signature: *const [96]u8) VrfRoot {
-    return if (isLegacyPubkey(pubkey)) computeLegacyVrfRoot(pubkey) else signature[0..40].*;
+    return if (isLegacyPubkey(pubkey)) @splat(0) else signature[0..40].*;
 }
 
 /// XMSS public key of a validator or builder without a registration. Nobody can sign with it
 pub fn computeLegacyXmssPubkey(pubkey: *const BLSPubkey) XmssPubkey {
     return pubkey[0..40].*;
-}
-
-pub fn computeLegacyVrfRoot(pubkey: *const BLSPubkey) VrfRoot {
-    return hashLegacy(pubkey, .vrf_root);
 }
 
 /// The validator of `state` that a deposit or request naming `pubkey` is for. From Izar a BLS public key names none.
@@ -88,8 +79,7 @@ test "the upgrade uses the BLS prefix while legacy deposits bind the withdrawal 
     var expected: [40]u8 = undefined;
 
     try std.testing.expectEqualSlices(u8, pubkey[0..40], &computeLegacyXmssPubkey(&pubkey));
-    _ = try std.fmt.hexToBytes(&expected, "307b73d0364ef5d33df6fe78afa02a101f1eff8bca1d9472c7a76e77b135e4190000000000000000");
-    try std.testing.expectEqualSlices(u8, &expected, &computeLegacyVrfRoot(&pubkey));
+    try std.testing.expectEqual(@as(VrfRoot, @splat(0)), computeDepositVrfRoot(&pubkey, &@as([96]u8, @splat(1))));
     _ = try std.fmt.hexToBytes(&expected, "bfca1ba361a83c7ced80bc99e1dc680f3c40238f2a8da65875c5079ad9086fc50000000000000000");
     try std.testing.expectEqualSlices(u8, &expected, &computeDepositPubkey(&pubkey, &withdrawal_credentials));
 }

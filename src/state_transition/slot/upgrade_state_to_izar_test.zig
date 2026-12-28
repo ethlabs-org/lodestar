@@ -395,7 +395,7 @@ test "Izar upgrade gives registered validators and builders their PQ public key 
             try std.testing.expectEqualSlices(u8, pq_data[40..80], &validator.vrf_root);
         } else {
             try std.testing.expectEqualSlices(u8, &izar.computeLegacyXmssPubkey(&fixture.validator_pubkeys[i]), &validator.pubkey);
-            const vrf_root = if (i == derived_key_index) pq_data[40..80] else &izar.computeLegacyVrfRoot(&fixture.validator_pubkeys[i]);
+            const vrf_root = if (i == derived_key_index) pq_data[40..80] else &@as(izar.VrfRoot, @splat(0));
             try std.testing.expectEqualSlices(u8, vrf_root, &validator.vrf_root);
         }
         if (isRegistered(i)) {
@@ -739,7 +739,7 @@ test "Izar deposits create validators with the VRF root of the deposit and refun
 
     const refunded = validators[validator_count + 1];
     try std.testing.expectEqualSlices(u8, &izar.computeDepositPubkey(&unknown_bls_pubkey, &credentials), &refunded.pubkey);
-    try std.testing.expectEqualSlices(u8, &izar.computeLegacyVrfRoot(&unknown_bls_pubkey), &refunded.vrf_root);
+    try std.testing.expectEqual(@as(izar.VrfRoot, @splat(0)), refunded.vrf_root);
     try std.testing.expectEqual(upgrade_epoch, refunded.exit_epoch);
     try std.testing.expectEqual(upgrade_epoch + fixture.config.chain.MIN_VALIDATOR_WITHDRAWABILITY_DELAY, refunded.withdrawable_epoch);
     // The second deposit waits until the validator of the first is withdrawable

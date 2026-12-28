@@ -295,7 +295,7 @@ const ValidatorUpgrade = struct {
         return validators;
     }
 
-    /// The derived keys of legacy validators dominate the cost, so the records are built in parallel
+    /// Build validator records in parallel.
     const UpgradedRecords = struct {
         upgrade: *const ValidatorUpgrade,
         validators: []ct.izar.Validator.Type,
@@ -332,7 +332,7 @@ const ValidatorUpgrade = struct {
             validator.vrf_root = pq_data[40..80].*;
         } else {
             validator.pubkey = izar.computeLegacyXmssPubkey(&pre.pubkey);
-            validator.vrf_root = izar.computeLegacyVrfRoot(&pre.pubkey);
+            validator.vrf_root = @splat(0);
         }
 
         // `initiate_legacy_validator_exits`: no churn is consumed, the validator could not attest while it waits in
