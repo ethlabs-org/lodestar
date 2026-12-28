@@ -5,6 +5,7 @@ import {config} from "@lodestar/config/default";
 import {getConfig} from "@lodestar/config/test-utils";
 import {ProtoBlock, PtcQuorumEvent} from "@lodestar/fork-choice";
 import {pubkeyCache} from "@lodestar/native/pubkeys";
+import {keepLastIzarUpgrade} from "@lodestar/native/state-transition";
 import {ForkName, SLOTS_PER_EPOCH, XMSS_PUBKEY_SIZE} from "@lodestar/params";
 import {BeaconStateGloas, BeaconStateView, createCachedBeaconState} from "@lodestar/state-transition";
 import {ssz} from "@lodestar/types";
@@ -16,6 +17,11 @@ import {PayloadIdCache} from "../../../src/execution/engine/payloadIdCache.js";
 import {MockedLogger, getMockedLogger} from "../../mocks/loggerMock.js";
 import {MockedBeaconChain, getMockedBeaconChain} from "../../mocks/mockedBeaconChain.js";
 import {generateCachedBellatrixState, generateState, zeroProtoBlock} from "../../utils/state.js";
+
+vi.mock("@lodestar/native/state-transition", async (importActual) => ({
+  ...(await importActual<typeof import("@lodestar/native/state-transition")>()),
+  keepLastIzarUpgrade: vi.fn(),
+}));
 
 describe("PrepareNextSlot scheduler", () => {
   const abortController = new AbortController();
@@ -204,6 +210,23 @@ describe("PrepareNextSlot scheduler", () => {
       spy.mock.calls[0][0].data.payloadAttributes
     );
     expect(loggerStub.error).not.toHaveBeenCalled();
+  });
+
+  it("izar - keeps the last upgrade only in the epochs around the fork, by the clock, and not after an abort", () => {
+    const controller = new AbortController();
+    const izarConfig = createChainForkConfig({...getConfig(ForkName.heze), IZAR_FORK_EPOCH: 5});
+    const izarScheduler = new PrepareNextSlotScheduler(chainStub, izarConfig, null, loggerStub, controller.signal);
+    const kept: number[] = [];
+    for (let slot = 3 * SLOTS_PER_EPOCH; slot <= 7 * SLOTS_PER_EPOCH; slot++) {
+      void izarScheduler.prepareForNextSlot(slot);
+      if (vi.mocked(keepLastIzarUpgrade).mock.lastCall?.[0]) kept.push(slot);
+    }
+    expect(kept).toEqual(Array.from({length: 2 * SLOTS_PER_EPOCH}, (_, i) => 4 * SLOTS_PER_EPOCH + i));
+
+    void izarScheduler.prepareForNextSlot(5 * SLOTS_PER_EPOCH);
+    expect(keepLastIzarUpgrade).toHaveBeenLastCalledWith(true);
+    controller.abort();
+    expect(keepLastIzarUpgrade).toHaveBeenLastCalledWith(false);
   });
 
   describe("izar - prepares the upgrade again on a late head", () => {

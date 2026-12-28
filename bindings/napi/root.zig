@@ -64,6 +64,7 @@ fn detectCpuCount() !usize {
 }
 
 fn cleanup(new_ref_count: u32) void {
+    @import("state_transition").keepLastIzarUpgrade(false);
     stateTransition.deinitReusedEpochTransitionCache();
     metrics.deinit();
     pool.state.deinit();

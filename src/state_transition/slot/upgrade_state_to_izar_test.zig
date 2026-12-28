@@ -14,6 +14,7 @@ const interopPubkeysCached = @import("../test_utils/interop_pubkeys.zig").intero
 const processSlots = @import("../state_transition.zig").processSlots;
 const calculateShufflingDecisionRoot = @import("../utils/epoch_shuffling.zig").calculateShufflingDecisionRoot;
 const deinitReusedEpochTransitionCache = @import("../cache/epoch_transition_cache.zig").deinitReusedEpochTransitionCache;
+const keepLastIzarUpgrade = @import("upgrade_state_to_izar.zig").keepLastIzarUpgrade;
 const isPqPubkeyRegisteredByOther = @import("../utils/heze.zig").isPqPubkeyRegisteredByOther;
 const izar = @import("../utils/izar.zig");
 const slashValidator = @import("../block/slash_validator.zig").slashValidator;
@@ -569,6 +570,123 @@ test "resetActiveValidators leaves a usable epoch cache when an allocation fails
         if (result) |_| break else |err| try std.testing.expectEqual(error.OutOfMemory, err);
     }
     try std.testing.expect(failures > 0);
+}
+
+test "Izar upgrade gives the same state after the upgrade of another state" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer keepLastIzarUpgrade(false);
+
+    var states: [5]*CachedBeaconState = undefined;
+    var state_count: usize = 0;
+    defer for (states[0..state_count]) |cached| {
+        cached.deinit();
+        fixture.allocator.destroy(cached);
+    };
+    while (state_count < 4) : (state_count += 1) {
+        states[state_count] = try fixture.cached.clone(fixture.allocator, .{ .transfer_cache = false });
+    }
+    const one_validator = states[1].state.castToFork(.heze);
+    var validator: ct.phase0.Validator.Type = undefined;
+    var validators = try one_validator.validators();
+    try validators.getValue(voted_index, &validator);
+    validator.activation_eligibility_epoch += 1;
+    try validators.setValue(voted_index, &validator);
+
+    const unfinalized_registrations = states[2].state.castToFork(.heze);
+    var registrations = try unfinalized_registrations.inner.get("validator_pq_registrations");
+    for (10..20) |i| {
+        var registration: ct.heze.ValidatorPQRegistration.Type = undefined;
+        try registrations.getValue(i, &registration);
+        registration.slot = finalized_slot + 1;
+        try registrations.setValue(i, &registration);
+    }
+
+    // Another registry: the last validator, which is not registered, has another BLS public key, and one more follows
+    var pubkeys: [validator_count + 2][48]u8 = undefined;
+    try interopPubkeysCached(pubkeys.len, &pubkeys);
+    var other_pubkeys = PubkeyCache.init(fixture.allocator, io);
+    defer other_pubkeys.deinit();
+    const other_registry = states[3].state.castToFork(.heze);
+    validators = try other_registry.validators();
+    try validators.getValue(validator_count - 1, &validator);
+    validator.pubkey = pubkeys[validator_count];
+    try validators.setValue(validator_count - 1, &validator);
+    validator.pubkey = pubkeys[validator_count + 1];
+    try validators.pushValue(&validator);
+    var balances = try other_registry.balances();
+    try balances.push(32 * eth);
+    var previous_participation = try other_registry.previousEpochParticipation();
+    try previous_participation.push(0);
+    var current_participation = try other_registry.currentEpochParticipation();
+    try current_participation.push(0);
+    var inactivity_scores = try other_registry.inactivityScores();
+    try inactivity_scores.push(0);
+
+    // Clones drop uncommitted changes
+    for (states[0..state_count]) |cached| try cached.state.commit();
+    {
+        const bytes = try states[3].state.serialize(fixture.allocator);
+        defer fixture.allocator.free(bytes);
+        const any_state = try fixture.allocator.create(AnyBeaconState);
+        errdefer fixture.allocator.destroy(any_state);
+        any_state.* = try AnyBeaconState.deserialize(fixture.allocator, &fixture.pool, .heze, bytes);
+        errdefer any_state.deinit();
+        states[4] = try CachedBeaconState.createCachedBeaconState(
+            fixture.allocator,
+            io,
+            any_state,
+            .{ .config = &fixture.config, .pubkey_cache = &other_pubkeys },
+            .{ .skip_sync_committee_cache = true, .skip_sync_pubkeys = false },
+        );
+        state_count += 1;
+    }
+
+    const used = [_]usize{ 0, 1, 2, 4 };
+    var expected: [states.len][32]u8 = undefined;
+    for (used) |i| expected[i] = try upgradedRoot(&fixture, states[i]);
+    for (used[1..]) |i| try std.testing.expect(!std.mem.eql(u8, &expected[0], &expected[i]));
+    keepLastIzarUpgrade(true);
+    for ([_]usize{ 0, 1, 0, 2, 1, 2, 4, 2, 4, 4, 0, 0 }) |i| {
+        try std.testing.expectEqual(expected[i], try upgradedRoot(&fixture, states[i]));
+    }
+
+    // Without a registration nobody can propose, which fails after the list was built. Nothing is kept from it
+    const unregistered = try fixture.cached.clone(fixture.allocator, .{ .transfer_cache = false });
+    defer {
+        unregistered.deinit();
+        fixture.allocator.destroy(unregistered);
+    }
+    const empty: ct.heze.ValidatorPQRegistrations.Type = .empty;
+    try unregistered.state.castToFork(.heze).inner.setValue("validator_pq_registrations", &empty);
+    try unregistered.state.commit();
+    deinitReusedEpochTransitionCache();
+    keepLastIzarUpgrade(false);
+    const without_last = fixture.pool.getNodesInUse();
+    keepLastIzarUpgrade(true);
+    _ = try upgradedRoot(&fixture, states[0]);
+    deinitReusedEpochTransitionCache();
+    try std.testing.expect(fixture.pool.getNodesInUse() > without_last);
+    try std.testing.expectError(error.NoEligibleProposer, upgradedRoot(&fixture, unregistered));
+    deinitReusedEpochTransitionCache();
+    try std.testing.expectEqual(without_last, fixture.pool.getNodesInUse());
+    try std.testing.expectEqual(expected[1], try upgradedRoot(&fixture, states[1]));
+
+    // Turned off without another epoch transition
+    keepLastIzarUpgrade(false);
+    deinitReusedEpochTransitionCache();
+    try std.testing.expectEqual(without_last, fixture.pool.getNodesInUse());
+}
+
+fn upgradedRoot(fixture: *Fixture, cached: *CachedBeaconState) ![32]u8 {
+    const upgraded = try cached.clone(fixture.allocator, .{ .transfer_cache = false });
+    defer {
+        upgraded.deinit();
+        fixture.allocator.destroy(upgraded);
+    }
+    try processSlots(fixture.allocator, io, upgraded, upgrade_slot, null, null);
+    return (try upgraded.state.hashTreeRoot()).*;
 }
 
 test "Izar upgrade renames pending deposits and settles the payments of unregistered builders" {
