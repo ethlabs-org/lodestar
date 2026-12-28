@@ -85,7 +85,7 @@ pub fn processAttestingSetUpdate(
 }
 
 /// `compute_core_indices_and_update_churn`: updates `state.core_entry_balance` and returns the
-/// core of `epoch` in rank order. Caller owns the slice.
+/// core of `epoch` in validator index order. Caller owns the slice.
 fn computeCoreIndicesAndUpdateChurn(
     allocator: Allocator,
     config: *const BeaconConfig,
@@ -120,6 +120,7 @@ fn computeCoreIndicesAndUpdateChurn(
                 i += 1;
             }
         }
+        std.mem.sortUnstable(u64, core, {}, std.sort.asc(u64));
         return core;
     }
 
@@ -168,13 +169,9 @@ fn computeCoreIndicesAndUpdateChurn(
     try state.inner.set("core_entry_balance", if (admitted.items.len < entrant_count) budget else 0);
 
     const core = try allocator.alloc(u64, staying.items.len + admitted.items.len);
-    errdefer allocator.free(core);
-    var ranks = try allocator.alloc(CoreRank, core.len);
-    defer allocator.free(ranks);
-    @memcpy(ranks[0..staying.items.len], staying.items);
-    @memcpy(ranks[staying.items.len..], admitted.items);
-    std.mem.sortUnstable(CoreRank, ranks, {}, CoreRank.lessThan);
-    for (ranks, core) |rank, *index| index.* = rank.index;
+    for (staying.items, core[0..staying.items.len]) |rank, *index| index.* = rank.index;
+    for (admitted.items, core[staying.items.len..]) |rank, *index| index.* = rank.index;
+    std.mem.sortUnstable(u64, core, {}, std.sort.asc(u64));
     return core;
 }
 
