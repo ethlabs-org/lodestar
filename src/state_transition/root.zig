@@ -29,6 +29,7 @@ pub const CommitteeParticipants = @import("./cache/committee_pubkeys.zig").Parti
 pub const builder_deposit_signature_cache = @import("./cache/builder_deposit_signature_cache.zig");
 pub const BuilderDepositSignatureCacheRc = builder_deposit_signature_cache.BuilderDepositSignatureCacheRc;
 pub const preVerifyBuilderDepositsPreGloas = @import("./utils/pre_verify_builder_deposits.zig").preVerifyBuilderDepositsPreGloas;
+pub const keepLastIzarUpgrade = @import("./slot/upgrade_state_to_izar.zig").keepLastIzarUpgrade;
 pub const pkix = @import("./cache/pkix.zig");
 pub const signature_set_verifier = @import("./signature_sets/verifier.zig");
 

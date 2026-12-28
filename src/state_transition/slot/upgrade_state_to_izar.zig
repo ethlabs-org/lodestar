@@ -19,12 +19,14 @@ const Allocator = std.mem.Allocator;
 const Diagnostics = @import("../diagnostics.zig").Diagnostics;
 const BeaconConfig = @import("config").BeaconConfig;
 const BeaconState = @import("fork_types").BeaconState;
+const Node = @import("persistent_merkle_tree").Node;
 const ct = @import("consensus_types");
 const c = @import("constants");
 const preset = @import("preset").preset;
 const GENESIS_EPOCH = @import("preset").GENESIS_EPOCH;
 const Epoch = ct.primitive.Epoch.Type;
 const Slot = ct.primitive.Slot.Type;
+const BLSPubkey = ct.primitive.BLSPubkey.Type;
 const Validator = ct.phase0.Validator.Type;
 const ValidatorPQRegistration = ct.heze.ValidatorPQRegistration.Type;
 const PendingPartialWithdrawal = ct.heze.PendingPartialWithdrawal.Type;
@@ -69,6 +71,8 @@ pub fn upgradeStateToIzar(
 ) !BeaconState(.izar) {
     var step_started = time.start(io);
     try heze_state.commit();
+    var reused = try ReusedValidators.init(allocator, heze_state.inner.pool, try heze_state.validatorsCount());
+    defer reused.deinit(allocator);
     var state = try heze_state.upgradeUnsafe();
     errdefer state.deinit();
 
@@ -87,9 +91,9 @@ pub fn upgradeStateToIzar(
     defer validators.deinit();
     try validators.applyConsolidations(heze_state);
     const builder_payment_quorum = builderPaymentQuorum(epoch_cache);
-    const upgraded_validators = try validators.upgraded(io, legacy_withdrawable_epoch);
+    const upgraded_validators = try validators.upgraded(io, legacy_withdrawable_epoch, &reused);
     defer allocator.free(upgraded_validators);
-    try validators.writeTo(&state, upgraded_validators);
+    try validators.writeTo(io, &state, upgraded_validators, &reused);
     observeStep(io, .validators, &step_started);
 
     try upgradeBuilders(allocator, io, heze_state, &state, epoch, builder_payment_quorum);
@@ -129,6 +133,7 @@ pub fn upgradeStateToIzar(
     pq_registration_positions.deinit();
     pq_registration_positions.* = .{ .allocator = positions_allocator };
     try epoch_cache.pubkey_cache.pq_registrants.clear(io);
+    try reused.keep(allocator, &state);
 
     heze_state.deinit();
     releaseReusedValidatorTree();
@@ -148,6 +153,104 @@ fn updatedEffectiveBalance(effective_balance: u64, balance: u64, max_effective_b
     }
     return effective_balance;
 }
+
+/// The validators of the last upgrade on this thread. Around the fork a node upgrades several states, the justified
+/// checkpoint, the head, and another head after a late block or a reorg, which differ in few validators.
+const LastUpgrade = struct {
+    allocator: Allocator,
+    pool: *Node.Pool,
+    /// Root of the validators list
+    validators: Node.Id,
+    /// The BLS public key that the keys of each validator were derived from, zero for those of a registration
+    derived_from: std.ArrayList(BLSPubkey),
+
+    /// Taken by the next upgrade, which leaves another one if it succeeds
+    threadlocal var last: ?LastUpgrade = null;
+    threadlocal var enabled = false;
+
+    fn deinit(self: *LastUpgrade) void {
+        self.pool.unref(self.validators);
+        self.derived_from.deinit(self.allocator);
+    }
+};
+
+/// Whether upgrades on this thread keep their validators for the next one, about as much memory as those of a state.
+/// Off by default. Who turns it on must turn it off again, and before the node pool is destroyed
+pub fn keepLastIzarUpgrade(keep: bool) void {
+    LastUpgrade.enabled = keep;
+    if (keep) return;
+    if (LastUpgrade.last) |*last| last.deinit();
+    LastUpgrade.last = null;
+}
+
+/// What an upgrade takes over from the last one, most of whose records and roots are the same
+const ReusedValidators = struct {
+    const View = ct.izar.Validators.TreeView;
+
+    /// Null without a last upgrade
+    view: ?*View = null,
+    /// Records in the tree of `view`
+    validators: []*const ct.izar.Validator.Type = &.{},
+    /// See `LastUpgrade`. Of the last upgrade until the record of this one is filled, empty if none is kept
+    derived_from: std.ArrayList(BLSPubkey) = .empty,
+    /// Whether each record of this upgrade differs from the one in `validators`
+    changed: []bool = &.{},
+
+    fn init(allocator: Allocator, pool: *Node.Pool, validator_count: usize) !ReusedValidators {
+        var self: ReusedValidators = .{};
+        errdefer self.deinit(allocator);
+        self.changed = try allocator.alloc(bool, validator_count);
+        if (LastUpgrade.last) |taken| {
+            var last = taken;
+            LastUpgrade.last = null;
+            defer last.deinit();
+            if (last.pool == pool and last.allocator.ptr == allocator.ptr) {
+                std.mem.swap(std.ArrayList(BLSPubkey), &self.derived_from, &last.derived_from);
+                const view = try View.init(allocator, pool, last.validators);
+                self.view = view;
+                self.validators = try allocator.alloc(*const ct.izar.Validator.Type, @min(try view.length(), validator_count));
+                var it = view.iteratorReadonly(0);
+                for (self.validators) |*validator| validator.* = (try it.nextValuePtr()).?;
+            }
+        }
+        if (LastUpgrade.enabled) {
+            try self.derived_from.ensureTotalCapacityPrecise(allocator, validator_count);
+            self.derived_from.items.len = validator_count;
+        }
+        return self;
+    }
+
+    fn deinit(self: *ReusedValidators, allocator: Allocator) void {
+        if (self.view) |view| view.deinit();
+        allocator.free(self.validators);
+        self.derived_from.deinit(allocator);
+        allocator.free(self.changed);
+    }
+
+    /// The list of `validators` as an edit of the last one, null if a new one is cheaper. Owned by the caller
+    fn edited(self: *ReusedValidators, validators: []const ct.izar.Validator.Type) !?*View {
+        const view = self.view orelse return null;
+        if (try view.length() > validators.len or std.mem.countScalar(bool, self.changed, true) > validators.len / 32) return null;
+        for (validators, self.changed, 0..) |*validator, changed, index| {
+            if (!changed) continue;
+            if (index < self.validators.len) try view.setValue(index, validator) else try view.pushValue(validator);
+        }
+        try view.commit();
+        view.clearCache();
+        self.view = null;
+        return view;
+    }
+
+    /// Leaves the validators of the upgraded `state` for the next upgrade
+    fn keep(self: *ReusedValidators, allocator: Allocator, state: *BeaconState(.izar)) !void {
+        if (!LastUpgrade.enabled) return;
+        const pool = state.inner.pool;
+        var validators = try state.validators();
+        try pool.ref(validators.getRoot());
+        LastUpgrade.last = .{ .allocator = allocator, .pool = pool, .validators = validators.getRoot(), .derived_from = self.derived_from };
+        self.derived_from = .empty;
+    }
+};
 
 const ValidatorUpgrade = struct {
     allocator: Allocator,
@@ -290,10 +393,15 @@ const ValidatorUpgrade = struct {
     }
 
     /// Owned by the caller
-    fn upgraded(self: *const ValidatorUpgrade, io: std.Io, legacy_withdrawable_epoch: Epoch) ![]ct.izar.Validator.Type {
+    fn upgraded(self: *const ValidatorUpgrade, io: std.Io, legacy_withdrawable_epoch: Epoch, reused: *const ReusedValidators) ![]ct.izar.Validator.Type {
         const validators = try self.allocator.alloc(ct.izar.Validator.Type, self.validators.len);
         errdefer self.allocator.free(validators);
-        const records: UpgradedRecords = .{ .upgrade = self, .validators = validators, .legacy_withdrawable_epoch = legacy_withdrawable_epoch };
+        const records: UpgradedRecords = .{
+            .upgrade = self,
+            .validators = validators,
+            .legacy_withdrawable_epoch = legacy_withdrawable_epoch,
+            .reused = reused.*,
+        };
         try validator_chunks.run(io, validators.len, &records, UpgradedRecords.fill);
         return validators;
     }
@@ -303,17 +411,32 @@ const ValidatorUpgrade = struct {
         upgrade: *const ValidatorUpgrade,
         validators: []ct.izar.Validator.Type,
         legacy_withdrawable_epoch: Epoch,
+        reused: ReusedValidators,
 
         fn fill(records: *const UpgradedRecords, chunk: validator_chunks.Chunk) void {
             const self = records.upgrade.*;
             const legacy_withdrawable_epoch = records.legacy_withdrawable_epoch;
+            const reused = records.reused;
             for (self.validators[chunk.start..chunk.end], records.validators[chunk.start..chunk.end], chunk.start..) |pre, *validator, index| {
-                self.fillRecord(pre, validator, index, legacy_withdrawable_epoch);
+                const last_validator = if (index < reused.validators.len) reused.validators[index] else null;
+                const derived_from = if (reused.derived_from.items.len > 0) &reused.derived_from.items[index] else null;
+                const derived_keys = if (last_validator != null and derived_from != null and std.mem.eql(u8, derived_from.?, &pre.pubkey)) last_validator else null;
+                self.fillRecord(pre, validator, index, legacy_withdrawable_epoch, derived_keys);
+                reused.changed[index] = last_validator == null or !std.meta.eql(last_validator.?.*, validator.*);
+                if (derived_from) |key| key.* = if (self.registration_of[index] == no_registration) pre.pubkey else @splat(0);
             }
         }
     };
 
-    fn fillRecord(self: *const ValidatorUpgrade, pre: *const Validator, validator: *ct.izar.Validator.Type, index: usize, legacy_withdrawable_epoch: Epoch) void {
+    /// `derived_keys` is a record of the validator with the keys derived from its BLS public key, if one is known
+    fn fillRecord(
+        self: *const ValidatorUpgrade,
+        pre: *const Validator,
+        validator: *ct.izar.Validator.Type,
+        index: usize,
+        legacy_withdrawable_epoch: Epoch,
+        derived_keys: ?*const ct.izar.Validator.Type,
+    ) void {
         const max_effective_balance = self.max_effective_balances[index];
         validator.* = .{
             .version = 0,
@@ -333,6 +456,9 @@ const ValidatorUpgrade = struct {
             const pq_data = &self.registrations[self.registration_of[index]].pq_data;
             validator.pubkey = pq_data[0..40].*;
             validator.vrf_root = pq_data[40..80].*;
+        } else if (derived_keys) |known| {
+            validator.pubkey = known.pubkey;
+            validator.vrf_root = known.vrf_root;
         } else {
             validator.pubkey = izar.computeLegacyXmssPubkey(&pre.pubkey);
             validator.vrf_root = izar.computeLegacyVrfRoot(&pre.pubkey);
@@ -350,9 +476,19 @@ const ValidatorUpgrade = struct {
         validator.withdrawable_epoch = @max(pre.withdrawable_epoch, legacy_withdrawable_epoch);
     }
 
-    fn writeTo(self: *const ValidatorUpgrade, state: *BeaconState(.izar), validators: []ct.izar.Validator.Type) !void {
-        const list = ct.izar.Validators.Type.fromOwnedSlice(validators);
-        try state.inner.setValue("validators", &list);
+    fn writeTo(self: *const ValidatorUpgrade, io: std.Io, state: *BeaconState(.izar), validators: []ct.izar.Validator.Type, reused: *ReusedValidators) !void {
+        const view = try reused.edited(validators) orelse blk: {
+            const list = ct.izar.Validators.Type.fromOwnedSlice(validators);
+            const new = try ct.izar.Validators.TreeView.fromValue(self.allocator, state.inner.pool, &list);
+            errdefer new.deinit();
+            // The next upgrade takes over the roots, too
+            _ = try new.getRoot().getRootParallel(state.inner.pool, io);
+            break :blk new;
+        };
+        {
+            errdefer view.deinit();
+            try state.inner.set("validators", view);
+        }
 
         var balances = try state.balances();
         var moved = self.moved.iterator(.{});

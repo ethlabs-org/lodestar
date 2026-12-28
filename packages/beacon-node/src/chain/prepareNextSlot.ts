@@ -7,6 +7,7 @@ import {
   getPtcVerdict,
   getSafeExecutionBlockHash,
 } from "@lodestar/fork-choice";
+import {keepLastIzarUpgrade} from "@lodestar/native/state-transition";
 import {
   ForkName,
   ForkPostBellatrix,
@@ -135,6 +136,7 @@ export class PrepareNextSlotScheduler {
         this.chain.emitter.off(ChainEvent.forkChoicePtcQuorum, this.onPtcQuorum);
         this.chain.emitter.off(routes.events.EventType.executionPayload, this.onExecutionPayloadImported);
         this.dropLastHezeSlot();
+        keepLastIzarUpgrade(false);
       },
       {once: true}
     );
@@ -144,6 +146,9 @@ export class PrepareNextSlotScheduler {
    * Use clockSlot instead of clockEpoch to schedule the task at more exact time.
    */
   prepareForNextSlot = async (clockSlot: Slot): Promise<void> => {
+    // The justified checkpoint, the head and a late head are all upgraded within the epochs before and after the fork
+    const clockEpoch = computeEpochAtSlot(clockSlot);
+    keepLastIzarUpgrade([clockEpoch, clockEpoch + 1].some((epoch) => isIzarUpgradeEpoch(this.config, epoch)));
     this.dropLastHezeSlot();
     if (isStartSlotOfEpoch(clockSlot + 1) && isIzarUpgradeEpoch(this.config, computeEpochAtSlot(clockSlot + 1))) {
       this.lastHezeSlot = {slot: clockSlot, headRoot: null};

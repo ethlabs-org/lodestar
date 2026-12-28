@@ -508,6 +508,8 @@ declare const bindings: {
   stateTransition: {
     /** Callers must exclude STF operations in this thread until teardown returns. */
     deinitReusedEpochTransitionCache: () => void;
+    /** See `keepLastIzarUpgrade` in `state-transition.d.ts` */
+    keepLastIzarUpgrade: (keep: boolean) => void;
   };
   metrics: {
     init: (options?: {historical?: boolean}) => void;
