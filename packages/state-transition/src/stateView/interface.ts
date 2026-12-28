@@ -106,7 +106,12 @@ export interface IBeaconStateView {
   getBeaconCommittee(slot: Slot, index: CommitteeIndex): Uint32Array;
   getBeaconCommitteeCountPerSlot(epoch: Epoch): number;
   /** The attesting set of an epoch from Izar: its core in rank order and its sorted orbit */
-  getAttestingSet(epoch: Epoch): {core: Uint32Array; orbit: Uint32Array};
+  getAttestingSet(epoch: Epoch): {
+    core: Uint32Array;
+    orbit: Uint32Array;
+    orbitCandidateCount: number;
+    baseRewardPerIncrement: number;
+  };
   // Decision roots
   previousDecisionRoot: RootHex;
   currentDecisionRoot: RootHex;

@@ -22,7 +22,17 @@ describe("chain / opPools / IzarAttestationPool", () => {
     epoch: 1,
     currentJustifiedCheckpoint: justified,
     previousJustifiedCheckpoint: previousJustified,
-    getAttestingSet: () => ({core: committee, orbit: new Uint32Array(0)}),
+    getAttestingSet: () => ({
+      core: committee,
+      orbit: new Uint32Array(0),
+      orbitCandidateCount: 0,
+      baseRewardPerIncrement: 10,
+    }),
+    effectiveBalanceIncrements: [32, 32, 32, 32],
+    latestBlockHeader: {slot: attSlot},
+    executionPayloadAvailability: {get: () => false},
+    getBlockRootAtEpoch: () => new Uint8Array(32),
+    getBlockRootAtSlot: () => new Uint8Array(32),
     getShufflingAtEpoch: () => ({
       committeesPerSlot: 1,
       committees: Array.from({length: SLOTS_PER_EPOCH}, () => [committee]),
@@ -98,6 +108,18 @@ describe("chain / opPools / IzarAttestationPool", () => {
     add(pool, timelyVoteWrongTarget, 2);
 
     const attestations = pool.getAttestationsForBlock({IZAR_FORK_EPOCH: 0}, forkChoice, lateState, []);
-    expect(attestations.map(({data}) => data)).toEqual([timelyVoteWrongTarget, lateVote]);
+    expect(attestations.map(({data}) => data)).toEqual([lateVote, timelyVoteWrongTarget]);
+  });
+
+  it("credits only the remaining flags of each attester", () => {
+    const pool = new IzarAttestationPool();
+    const older = {...getData(justified), slot: attSlot - 1};
+    add(pool, getData(justified), 0);
+    add(pool, older, 1);
+    add(pool, older, 2);
+    add(pool, older, 3);
+    const partial = {...state, getCurrentEpochParticipation: () => 1} as unknown as IBeaconStateView;
+    const atts = pool.getAttestationsForBlock({IZAR_FORK_EPOCH: 0}, forkChoice, partial, []);
+    expect(atts.map((a) => a.data.slot)).toEqual([attSlot - 1, attSlot]);
   });
 });

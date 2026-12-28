@@ -1893,6 +1893,7 @@ pub fn getAttestingSet(self: *BeaconStateView, epoch_arg: js.Number) !js.Value {
     try obj.setNamedProperty("core", try numberSliceToNapiValue(env, u64, set.core, .{ .typed_array = .uint32 }));
     try obj.setNamedProperty("orbit", try numberSliceToNapiValue(env, u64, set.orbit, .{ .typed_array = .uint32 }));
     try obj.setNamedProperty("orbitCandidateCount", try env.createInt64(@intCast(set.orbit_candidate_count)));
+    try obj.setNamedProperty("baseRewardPerIncrement", try env.createInt64(@intCast(cached_state.epoch_cache.base_reward_per_increment)));
     return js_types.wrap(js.Value, obj);
 }
 

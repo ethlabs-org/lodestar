@@ -354,7 +354,7 @@ export declare class BeaconStateView {
   getBuilderBidLimit(builderIndex: number): number;
   getEpochPTCs(epoch: number): Uint32Array[];
   /** The attesting set of an epoch from Izar: its core in rank order and its orbit sorted by index */
-  getAttestingSet(epoch: number): {core: Uint32Array; orbit: Uint32Array; orbitCandidateCount: number};
+  getAttestingSet(epoch: number): {core: Uint32Array; orbit: Uint32Array; orbitCandidateCount: number; baseRewardPerIncrement: number};
   getPayloadTimelinessCommittee(slot: number): Uint32Array;
   getIndicesInPayloadTimelinessCommittee(validatorIndex: number, slot: number): number[];
   /** Clone this view and apply serialized Gloas ExecutionRequests from the full parent. */

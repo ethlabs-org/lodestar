@@ -334,7 +334,7 @@ export class NativeBeaconStateView implements IBeaconStateViewLatestFork {
     return cached;
   }
 
-  getAttestingSet(epoch: Epoch): {core: Uint32Array; orbit: Uint32Array} {
+  getAttestingSet(epoch: Epoch): ReturnType<IBeaconStateView["getAttestingSet"]> {
     return this.binding.getAttestingSet(epoch);
   }
 

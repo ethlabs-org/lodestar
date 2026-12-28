@@ -3,16 +3,26 @@ import {ChainConfig} from "@lodestar/config";
 import {IForkChoice} from "@lodestar/fork-choice";
 import {
   ForkPostIzar,
+  ForkSeq,
   MAX_ATTESTATIONS_IZAR,
   MAX_ATTESTATION_SIGNATURES_PER_BLOCK,
   MAX_COMMITTEES_PER_SLOT,
   MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK,
   MIN_ATTESTATION_INCLUSION_DELAY,
   SLOTS_PER_EPOCH,
+  TIMELY_SOURCE_WEIGHT_IZAR,
+  TIMELY_TARGET_WEIGHT,
+  TIMELY_HEAD_WEIGHT_IZAR,
 } from "@lodestar/params";
-import {IBeaconStateView, computeEpochAtSlot, getBeaconCommittee, isStatePostAltair} from "@lodestar/state-transition";
+import {
+  IBeaconStateView,
+  RootCache,
+  computeEpochAtSlot,
+  getAttestationParticipationStatus,
+  getBeaconCommittee,
+  isStatePostGloas,
+} from "@lodestar/state-transition";
 import {Attestation, AttesterSlashing, RootHex, SingleAttestation, Slot, ValidatorIndex, phase0} from "@lodestar/types";
-import {byteArrayEquals} from "@lodestar/utils";
 import {getValidateAttestationDataFn} from "./aggregatedAttestationPool.js";
 import {InsertOutcome} from "./types.js";
 
@@ -20,7 +30,13 @@ import {InsertOutcome} from "./types.js";
 const SLOTS_RETAINED = 2 * SLOTS_PER_EPOCH;
 /** Bound on the attesters kept for one data, far above any committee of the attesting set */
 const MAX_ATTESTERS_PER_DATA = 2 ** 14;
-const TIMELY_SOURCE_INCLUSION_DELAY = Math.floor(Math.sqrt(SLOTS_PER_EPOCH));
+const weights = Array.from(
+  {length: 8},
+  (_, mask) =>
+    (mask & 1 ? TIMELY_SOURCE_WEIGHT_IZAR : 0) +
+    (mask & 2 ? TIMELY_TARGET_WEIGHT : 0) +
+    (mask & 4 ? TIMELY_HEAD_WEIGHT_IZAR : 0)
+);
 
 /**
  * What a packing attempt reports for the `orbit` measurement profile. `eligibleCore` and `eligibleOrbit` count the
@@ -99,9 +115,7 @@ export class IzarAttestationPool {
    * `MAX_ATTESTATIONS_IZAR` of them with the signatures `attesterSlashings` leave of
    * `MAX_ATTESTATION_SIGNATURES_PER_BLOCK`, at most `MAX_ORBIT_ATTESTATION_SIGNATURES_PER_BLOCK` of the orbit.
    *
-   * Data are taken in the order of the reward they bring: the previous slot's, then those still timely for the
-   * source flag, then the rest with a target in the previous epoch first, and within a slot the data with more
-   * attesters first. An attester is left out once the state credits it with any flag of the target epoch.
+   * Choose the group with the greatest additional reward within the remaining budgets.
    *
    * Gossip validation does not check `data.source`, so data whose source is not the state's justified checkpoint
    * for its target epoch (or whose shuffling differs from the state's) are skipped: `process_attestation` would
@@ -127,56 +141,116 @@ export class IzarAttestationPool {
     const stateEpoch = computeEpochAtSlot(stateSlot);
     const groups = this.getCandidateGroups(stateSlot, stateEpoch);
     const validateAttestationDataFn = getValidateAttestationDataFn(config, forkChoice, state);
-    const orbitByEpoch = new Map<number, Set<ValidatorIndex>>();
+    if (!isStatePostGloas(state)) return [];
+    const roots = new RootCache(state);
+    const increments = state.effectiveBalanceIncrements;
+    const orbitByEpoch = new Map<
+      number,
+      {orbit: Set<ValidatorIndex>; count: number; increment: number; earned: Map<number, number>}
+    >();
+    type Vote = {index: number; attester: Attester; orbit: boolean; flags: number; base: number; value: number};
+    const candidates: {data: phase0.AttestationData; votes: Vote[]; earned: Map<number, number>}[] = [];
     const attestations: Attestation<ForkPostIzar>[] = [];
 
     for (const group of groups) {
-      if (signatureBudget === 0 || attestations.length === MAX_ATTESTATIONS_IZAR) {
-        if (packing) packing.stoppedEarly = true;
-        break;
-      }
-
       const {data} = group;
       if (validateAttestationDataFn(data) !== null) continue;
       const epoch = data.target.epoch;
-      // Too late for the source flag and a wrong target: the votes earn no flag, so the state would never credit them
-      // and every block would pack them again
-      if (
-        stateSlot - data.slot > TIMELY_SOURCE_INCLUSION_DELAY &&
-        !byteArrayEquals(data.target.root, state.getBlockRootAtEpoch(epoch))
-      ) {
+      let flags: number;
+      try {
+        flags = getAttestationParticipationStatus(
+          ForkSeq.izar,
+          data,
+          stateSlot - data.slot,
+          stateEpoch,
+          roots,
+          state.executionPayloadAvailability,
+          state.latestBlockHeader.slot
+        ).flags;
+      } catch {
+        // A payload index can be invalid on the proposal branch.
         continue;
       }
-      let orbit = orbitByEpoch.get(epoch);
-      if (orbit === undefined) {
-        orbit = new Set(state.getAttestingSet(epoch).orbit);
-        orbitByEpoch.set(epoch, orbit);
+      if (!flags) continue;
+      let info = orbitByEpoch.get(epoch);
+      if (info === undefined) {
+        const set = state.getAttestingSet(epoch);
+        info = {
+          orbit: new Set(set.orbit),
+          count: set.orbitCandidateCount,
+          increment: set.baseRewardPerIncrement,
+          earned: new Map(),
+        };
+        orbitByEpoch.set(epoch, info);
       }
       const shuffling = state.getShufflingAtEpoch(epoch);
       const committeesPerSlot = shuffling.committeesPerSlot;
 
-      const included = new Map<ValidatorIndex, Attester>();
+      const votes: Vote[] = [];
       for (const [attesterIndex, attester] of group.attesters) {
-        if (signatureBudget === 0) {
-          if (packing) packing.stoppedEarly = true;
-          break;
-        }
         if (attester.committeeIndex >= committeesPerSlot) continue;
-        if (this.isCredited(state, stateEpoch, epoch, attesterIndex)) continue;
         if (!getBeaconCommittee(shuffling, data.slot, attester.committeeIndex).includes(attesterIndex)) continue;
-        const isOrbit = orbit.has(attesterIndex);
+        const missing =
+          flags &
+          ~(epoch === stateEpoch
+            ? state.getCurrentEpochParticipation(attesterIndex)
+            : state.getPreviousEpochParticipation(attesterIndex));
+        if (!missing) continue;
+        const isOrbit = info.orbit.has(attesterIndex);
         if (packing) {
           if (isOrbit) packing.eligibleOrbit++;
           else packing.eligibleCore++;
         }
-        if (isOrbit && orbitBudget === 0) continue;
-        included.set(attesterIndex, attester);
-        signatureBudget--;
-        if (isOrbit) orbitBudget--;
+        const reward = increments[attesterIndex] * info.increment;
+        const base = isOrbit ? Math.floor((reward * info.count) / info.orbit.size) : reward;
+        votes.push({index: attesterIndex, attester, orbit: isOrbit, flags: missing, base, value: 0});
       }
-      if (included.size === 0) continue;
-
-      attestations.push(computeAttestationFromGroup(shuffling, data, included));
+      if (votes.length) candidates.push({data, votes, earned: info.earned});
+    }
+    while (signatureBudget && attestations.length < MAX_ATTESTATIONS_IZAR) {
+      let best = -1;
+      let highest = 0;
+      let bestCost = 1;
+      // When data are scarce, charge each group at least one place's share of the signatures.
+      const places = MAX_ATTESTATIONS_IZAR - attestations.length;
+      const minCost =
+        candidates.reduce((n, group) => n + group.votes.length, 0) <= signatureBudget
+          ? signatureBudget
+          : candidates.length > places
+            ? Math.ceil(signatureBudget / places)
+            : 1;
+      for (const [i, {votes, earned}] of candidates.entries()) {
+        for (const v of votes) v.value = v.base * weights[v.flags & ~(earned.get(v.index) ?? 0)];
+        votes.sort((a, b) => b.value - a.value);
+        let score = 0,
+          left = signatureBudget,
+          orbitLeft = orbitBudget;
+        for (const v of votes) {
+          if (!left || !v.value) break;
+          if (v.orbit && !orbitLeft) continue;
+          score += v.value;
+          left--;
+          if (v.orbit) orbitLeft--;
+        }
+        const cost = Math.max(minCost, signatureBudget - left);
+        if (score / cost > highest / bestCost || (score / cost === highest / bestCost && score > highest)) {
+          best = i;
+          highest = score;
+          bestCost = cost;
+        }
+      }
+      if (best < 0) break;
+      const [{data, votes, earned}] = candidates.splice(best, 1);
+      const included = new Map<ValidatorIndex, Attester>();
+      for (const v of votes) {
+        if (!signatureBudget || !v.value) break;
+        if (v.orbit && !orbitBudget) continue;
+        included.set(v.index, v.attester);
+        earned.set(v.index, (earned.get(v.index) ?? 0) | v.flags);
+        signatureBudget--;
+        if (v.orbit) orbitBudget--;
+      }
+      attestations.push(computeAttestationFromGroup(state.getShufflingAtEpoch(data.target.epoch), data, included));
     }
 
     if (packing) {
@@ -193,28 +267,14 @@ export class IzarAttestationPool {
         slots.push(slot);
       }
     }
-    const rank = (slot: Slot): number => {
-      const delay = stateSlot - slot;
-      if (delay === MIN_ATTESTATION_INCLUSION_DELAY) return 0;
-      if (delay <= TIMELY_SOURCE_INCLUSION_DELAY) return 1;
-      return computeEpochAtSlot(slot) < stateEpoch ? 2 : 3;
-    };
-    slots.sort((a, b) => rank(a) - rank(b) || b - a);
 
     const groups: DataGroup[] = [];
     for (const slot of slots) {
       const byRoot = this.bySlot.get(slot);
       if (byRoot === undefined) continue;
-      groups.push(...Array.from(byRoot.values()).sort((a, b) => b.attesters.size - a.attesters.size));
+      groups.push(...byRoot.values());
     }
     return groups;
-  }
-
-  private isCredited(state: IBeaconStateView, stateEpoch: number, epoch: number, index: ValidatorIndex): boolean {
-    if (!isStatePostAltair(state)) return false;
-    const flags =
-      epoch === stateEpoch ? state.getCurrentEpochParticipation(index) : state.getPreviousEpochParticipation(index);
-    return flags !== 0;
   }
 }
 
