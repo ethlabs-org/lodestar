@@ -395,10 +395,10 @@ describe("PrepareNextSlot scheduler", () => {
 
     // The scheduled upgrade took from 8 s to 9 s
     it.each([
-      {arrivalMs: 10_900, waitMs: 0, upgraded: true},
-      {arrivalMs: 11_100, waitMs: 0, upgraded: false},
-      {arrivalMs: 10_900, waitMs: 200, upgraded: false},
-    ])("only with time left for the upgrade: head at $arrivalMs ms, $waitMs ms in the queue", async (testCase) => {
+      {arrivalMs: 11_400, waitMs: 0, upgraded: true},
+      {arrivalMs: 11_600, waitMs: 0, upgraded: false},
+      {arrivalMs: 11_400, waitMs: 200, upgraded: false},
+    ])("only with time left for half the upgrade: head at $arrivalMs ms, $waitMs ms in the queue", async (testCase) => {
       const {
         clockSlot,
         heads: [a, b, c],
@@ -421,7 +421,7 @@ describe("PrepareNextSlot scheduler", () => {
       expect(loggerStub.error).not.toHaveBeenCalled();
     });
 
-    it("only with the time of the scheduled upgrade left, not that of a faster late one", async () => {
+    it("only with half the time of the scheduled upgrade left, not of a faster late one", async () => {
       const {
         heads: [a, b, c],
         setHead,
@@ -431,10 +431,40 @@ describe("PrepareNextSlot scheduler", () => {
       setHead(b);
       await vi.advanceTimersByTimeAsync(10);
       requests[1].resolve();
-      await vi.advanceTimersByTimeAsync(11_100 - 9020);
+      await vi.advanceTimersByTimeAsync(11_600 - 9020);
       setHead(c);
       await vi.advanceTimersByTimeAsync(10);
       expect(requested()).toEqual([a.blockRoot, b.blockRoot]);
+    });
+
+    it.each([
+      {name: "stays the head", replaced: false},
+      {name: "is replaced", replaced: true},
+    ])("with at most one upgrade that runs into the fork slot, if its block $name", async ({replaced}) => {
+      const {
+        clockSlot,
+        heads: [a, b, c],
+        setHead,
+        requests,
+        requested,
+        attributes,
+      } = await init();
+      await vi.advanceTimersByTimeAsync(11_400 - 9010);
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot]);
+      if (replaced) setHead(c);
+      await vi.advanceTimersByTimeAsync(700);
+      expect(chainStub.clock.currentSlot).toBe(clockSlot + 1);
+      // The upgrade blocks the event loop, so its run goes on before the clock tells the scheduler of the fork slot
+      requests[1].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      setHead(replaced ? b : c);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot]);
+      // Only those of the scheduled run
+      expect(attributes).toHaveBeenCalledTimes(1);
+      expect(loggerStub.error).not.toHaveBeenCalled();
     });
 
     it.each(["cached", "fails"] as const)("not if the scheduled run shows no upgrade time: %s", async (scheduled) => {

@@ -182,13 +182,14 @@ export class PrepareNextSlotScheduler {
         this.chain.forkChoice.getHead().blockRoot !== lastHezeSlot?.headRoot);
     const prepareSlot = clockSlot + 1;
     let transitionStartMs = -Infinity;
-    // An upgrade cannot be stopped, and if its head is replaced the fork slot waits for it in vain. So the one of a late
-    // head only starts with as much time left as the scheduled one took, else the first Izar block runs it
+    // An upgrade cannot be stopped. If the late head stays, the fork slot needs its upgrade anyway, but if it is replaced
+    // the fork slot waits for the rest in vain. So a late one only starts with half the time left that the scheduled one
+    // took, else the first Izar block runs it
     const beforeEpochTransition = (): void => {
       transitionStartMs = Date.now();
       if (
         reason === PreparePayloadReason.izarHead &&
-        (isObsolete() || -this.chain.clock.msFromSlot(prepareSlot) < (lastHezeSlot?.upgradeMs ?? Infinity))
+        (isObsolete() || -this.chain.clock.msFromSlot(prepareSlot) < (lastHezeSlot?.upgradeMs ?? Infinity) / 2)
       ) {
         throw new ErrorAborted("Izar upgrade of a late head");
       }
