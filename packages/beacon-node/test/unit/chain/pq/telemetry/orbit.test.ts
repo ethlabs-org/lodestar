@@ -73,8 +73,14 @@ const state = {
   previousJustifiedCheckpoint: justified,
   forkName: ForkName.izar,
   getBeaconProposer: () => 7,
-  getAttestingSet: () => ({orbit: [2]}),
-  getCurrentEpochParticipation: (index: number) => (index === 3 ? 1 : 0),
+  getAttestingSet: () => ({orbit: [2], orbitCandidateCount: 1, baseRewardPerIncrement: 10}),
+  // Validator 3 already holds every flag a vote of slot 0 earns
+  getCurrentEpochParticipation: (index: number) => (index === 3 ? 0b111 : 0),
+  effectiveBalanceIncrements: new Uint16Array(4096).fill(32),
+  latestBlockHeader: {slot: 0},
+  executionPayloadAvailability: {get: () => false},
+  getBlockRootAtEpoch: () => new Uint8Array(32),
+  getBlockRootAtSlot: () => new Uint8Array(32),
   getShufflingAtEpoch: () => ({committeesPerSlot: 1, committees: [[Uint32Array.from([1, 2, 3])]]}),
   isStateValidatorsNodesPopulated: () => true,
   getShufflingDecisionRoot: () => parentRoot,
@@ -136,7 +142,7 @@ describe("Orbit beacon node events", () => {
     const orbitMembers = Array.from({length: orbitCount}, (_, i) => 100 + i);
     const capState = {
       ...state,
-      getAttestingSet: () => ({orbit: orbitMembers}),
+      getAttestingSet: () => ({orbit: orbitMembers, orbitCandidateCount: orbitCount, baseRewardPerIncrement: 10}),
       getCurrentEpochParticipation: () => 0,
       getShufflingAtEpoch: () => ({committeesPerSlot: 1, committees: [[committee]]}),
     } as unknown as IBeaconStateView;
@@ -162,11 +168,12 @@ describe("Orbit beacon node events", () => {
     });
   });
 
-  it("counts eligibility over the examined part only once the signature cap stops the examination", () => {
+  // The packer examines every candidate before it selects, so the signature cap limits the selection only
+  it("counts every candidate as eligible when the signature cap limits the selection", () => {
     const committee = Uint32Array.from({length: MAX_ATTESTATION_SIGNATURES_PER_BLOCK + 10}, (_, i) => i);
     const capState = {
       ...state,
-      getAttestingSet: () => ({orbit: []}),
+      getAttestingSet: () => ({orbit: [], orbitCandidateCount: 0, baseRewardPerIncrement: 10}),
       getCurrentEpochParticipation: () => 0,
       getShufflingAtEpoch: () => ({committeesPerSlot: 1, committees: [[committee]]}),
     } as unknown as IBeaconStateView;
@@ -186,7 +193,7 @@ describe("Orbit beacon node events", () => {
     const attempt = records.find((r) => r.event_name === OrbitEvent.proposalAttempt);
     expect(attempt?.data).toMatchObject({
       packing: {
-        eligible: {scope: "examined", core: MAX_ATTESTATION_SIGNATURES_PER_BLOCK, orbit: 0},
+        eligible: {scope: "snapshot", core: MAX_ATTESTATION_SIGNATURES_PER_BLOCK + 10, orbit: 0},
         selected: {core: MAX_ATTESTATION_SIGNATURES_PER_BLOCK, orbit: 0},
       },
     });
