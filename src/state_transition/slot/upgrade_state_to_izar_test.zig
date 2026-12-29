@@ -614,34 +614,12 @@ test "Izar upgrade gives the same state after the upgrade of another state" {
     validator.pubkey = pubkeys[validator_count];
     try validators.setValue(validator_count - 1, &validator);
     validator.pubkey = pubkeys[validator_count + 1];
-    try validators.pushValue(&validator);
-    var balances = try other_registry.balances();
-    try balances.push(32 * eth);
-    var previous_participation = try other_registry.previousEpochParticipation();
-    try previous_participation.push(0);
-    var current_participation = try other_registry.currentEpochParticipation();
-    try current_participation.push(0);
-    var inactivity_scores = try other_registry.inactivityScores();
-    try inactivity_scores.push(0);
+    try pushValidator(states[3], &validator);
 
     // Clones drop uncommitted changes
     for (states[0..state_count]) |cached| try cached.state.commit();
-    {
-        const bytes = try states[3].state.serialize(fixture.allocator);
-        defer fixture.allocator.free(bytes);
-        const any_state = try fixture.allocator.create(AnyBeaconState);
-        errdefer fixture.allocator.destroy(any_state);
-        any_state.* = try AnyBeaconState.deserialize(fixture.allocator, &fixture.pool, .heze, bytes);
-        errdefer any_state.deinit();
-        states[4] = try CachedBeaconState.createCachedBeaconState(
-            fixture.allocator,
-            io,
-            any_state,
-            .{ .config = &fixture.config, .pubkey_cache = &other_pubkeys },
-            .{ .skip_sync_committee_cache = true, .skip_sync_pubkeys = false },
-        );
-        state_count += 1;
-    }
+    states[4] = try withPubkeyCache(&fixture, states[3], &other_pubkeys);
+    state_count += 1;
 
     const used = [_]usize{ 0, 1, 2, 4 };
     var expected: [states.len][32]u8 = undefined;
@@ -677,6 +655,83 @@ test "Izar upgrade gives the same state after the upgrade of another state" {
     keepLastIzarUpgrade(false);
     deinitReusedEpochTransitionCache();
     try std.testing.expectEqual(without_last, fixture.pool.getNodesInUse());
+}
+
+test "Izar upgrade appends validators to the list of the last upgrade" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer keepLastIzarUpgrade(false);
+
+    // As many as fill the last subtree of a progressive list, so that one more adds a subtree
+    const full_count = if (active_preset == .minimal) 85 else 341;
+    var pubkeys: [full_count + 1][48]u8 = undefined;
+    try interopPubkeysCached(pubkeys.len, &pubkeys);
+    var pubkey_cache = PubkeyCache.init(fixture.allocator, io);
+    defer pubkey_cache.deinit();
+
+    const grown = try fixture.cached.clone(fixture.allocator, .{ .transfer_cache = false });
+    defer {
+        grown.deinit();
+        fixture.allocator.destroy(grown);
+    }
+    var validator: ct.phase0.Validator.Type = undefined;
+    var validators = try grown.state.castToFork(.heze).validators();
+    try validators.getValue(unregistered_index, &validator);
+
+    var states: [3]*CachedBeaconState = undefined;
+    var state_count: usize = 0;
+    defer for (states[0..state_count]) |cached| {
+        cached.deinit();
+        fixture.allocator.destroy(cached);
+    };
+    for (validator_count..full_count + 1) |i| {
+        validator.pubkey = pubkeys[i];
+        try pushValidator(grown, &validator);
+        if (i + 1 < full_count - 1) continue;
+        try grown.state.commit();
+        states[state_count] = try withPubkeyCache(&fixture, grown, &pubkey_cache);
+        state_count += 1;
+    }
+
+    var expected: [states.len][32]u8 = undefined;
+    for (states, &expected) |cached, *root| root.* = try upgradedRoot(&fixture, cached);
+    keepLastIzarUpgrade(true);
+    // Within the last subtree, into a new one, then both at once
+    for ([_]usize{ 0, 1, 2, 0, 2 }) |i| {
+        try std.testing.expectEqual(expected[i], try upgradedRoot(&fixture, states[i]));
+    }
+}
+
+fn pushValidator(cached: *CachedBeaconState, validator: *const ct.phase0.Validator.Type) !void {
+    const state = cached.state.castToFork(.heze);
+    var validators = try state.validators();
+    try validators.pushValue(validator);
+    var balances = try state.balances();
+    try balances.push(32 * eth);
+    var previous_participation = try state.previousEpochParticipation();
+    try previous_participation.push(0);
+    var current_participation = try state.currentEpochParticipation();
+    try current_participation.push(0);
+    var inactivity_scores = try state.inactivityScores();
+    try inactivity_scores.push(0);
+}
+
+/// A copy of `cached` whose validators have their public keys in `pubkey_cache`. Owned by the caller
+fn withPubkeyCache(fixture: *Fixture, cached: *CachedBeaconState, pubkey_cache: *PubkeyCache) !*CachedBeaconState {
+    const bytes = try cached.state.serialize(fixture.allocator);
+    defer fixture.allocator.free(bytes);
+    const state = try fixture.allocator.create(AnyBeaconState);
+    errdefer fixture.allocator.destroy(state);
+    state.* = try AnyBeaconState.deserialize(fixture.allocator, &fixture.pool, .heze, bytes);
+    errdefer state.deinit();
+    return CachedBeaconState.createCachedBeaconState(
+        fixture.allocator,
+        io,
+        state,
+        .{ .config = &fixture.config, .pubkey_cache = pubkey_cache },
+        .{ .skip_sync_committee_cache = true, .skip_sync_pubkeys = false },
+    );
 }
 
 fn upgradedRoot(fixture: *Fixture, cached: *CachedBeaconState) ![32]u8 {
