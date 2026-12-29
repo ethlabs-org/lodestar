@@ -41,6 +41,8 @@ export type StateRegenerationOpts = {
   dontTransferCache: boolean;
   /** Reload the state from disk if it is not in memory, only for `getBlockSlotState` and not to be used often */
   allowDiskReload?: boolean;
+  /** Called right before each epoch transition, only for `getBlockSlotState`. Throws to give up the request */
+  beforeEpochTransition?: () => void;
 };
 
 export interface IStateRegenerator extends IStateRegeneratorInternal {

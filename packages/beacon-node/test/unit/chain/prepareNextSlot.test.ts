@@ -231,7 +231,7 @@ describe("PrepareNextSlot scheduler", () => {
 
   describe("izar - prepares the upgrade again on a late head", () => {
     /** A scheduler that prepared head `a` in the last slot before the fork */
-    const init = async () => {
+    const init = async ({engineFails = false, scheduled = "upgrades" as "upgrades" | "cached" | "fails"} = {}) => {
       const controller = new AbortController();
       const upgradeEpoch = 2;
       const izarConfig = createChainForkConfig({...getConfig(ForkName.heze), IZAR_FORK_EPOCH: upgradeEpoch});
@@ -267,20 +267,24 @@ describe("PrepareNextSlot scheduler", () => {
       beaconProposerCacheStub.has.mockReturnValue(true);
       beaconProposerCacheStub.getOrDefault.mockReturnValue("0x fee recipient address");
       (executionEngineStub as unknown as {payloadIdCache: PayloadIdCache}).payloadIdCache = new PayloadIdCache();
-      const requests: {root: string; resolve: () => void}[] = [];
-      regenStub.getBlockSlotState.mockImplementation(
-        (block) =>
-          new Promise((resolve) => {
-            const state = new BeaconStateView(
-              createCachedBeaconState(generateState({slot: clockSlot}, gloasConfig, true), {
-                config: gloasConfig,
-                pubkeyCache,
-              })
-            );
-            vi.spyOn(state, "getBeaconProposer").mockReturnValue(proposerIndex);
-            requests.push({root: block.blockRoot, resolve: () => resolve(state)});
-          })
-      );
+      if (engineFails) executionEngineStub.notifyForkchoiceUpdate.mockRejectedValueOnce(new Error("engine offline"));
+      const requests: {root: string; resolve: () => void; reject: (e: Error) => void}[] = [];
+      // Requests wait here for the jobs before them, `requests` has those whose upgrade started
+      const queue = {jobsBefore: Promise.resolve()};
+      regenStub.getBlockSlotState.mockImplementation(async (block, _slot, opts) => {
+        await queue.jobsBefore;
+        if (block.blockRoot !== a.blockRoot || scheduled !== "cached") opts.beforeEpochTransition?.();
+        return new Promise((resolve, reject) => {
+          const state = new BeaconStateView(
+            createCachedBeaconState(generateState({slot: clockSlot}, gloasConfig, true), {
+              config: gloasConfig,
+              pubkeyCache,
+            })
+          );
+          vi.spyOn(state, "getBeaconProposer").mockReturnValue(proposerIndex);
+          requests.push({root: block.blockRoot, resolve: () => resolve(state), reject});
+        });
+      });
       const requested = (): string[] => requests.map(({root}) => root);
       const attributes = vi.fn();
       chainStub.emitter.on(routes.events.EventType.payloadAttributes, attributes);
@@ -291,16 +295,18 @@ describe("PrepareNextSlot scheduler", () => {
       setHead(a);
       void izarScheduler.prepareForNextSlot(clockSlot);
       await vi.advanceTimersByTimeAsync(9000);
-      requests[0].resolve();
+      if (scheduled === "fails") requests[0].reject(new Error("no state"));
+      else requests[0].resolve();
       await vi.advanceTimersByTimeAsync(10);
       expect(requested()).toEqual([a.blockRoot]);
-      expect(attributes).toHaveBeenCalledTimes(1);
+      expect(attributes).toHaveBeenCalledTimes(scheduled === "fails" ? 0 : 1);
       return {
         izarScheduler,
         controller,
         clockSlot,
         heads: [a, b, c],
         setHead,
+        queue,
         requests,
         requested,
         attributes,
@@ -358,6 +364,106 @@ describe("PrepareNextSlot scheduler", () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(requested()).toEqual([a.blockRoot, b.blockRoot, c.blockRoot]);
       expect(loggerStub.error).not.toHaveBeenCalled();
+    });
+
+    it("only on the last of several that arrive while the upgrade waits", async () => {
+      const {
+        heads: [a, b, c],
+        setHead,
+        queue,
+        requests,
+        requested,
+        attributes,
+      } = await init();
+      const d = {...c, blockRoot: toRootHex(new Uint8Array(32).fill(4))};
+      let runJobs = (): void => {};
+      queue.jobsBefore = new Promise((resolve) => {
+        runJobs = resolve;
+      });
+      for (const head of [b, c, d]) {
+        setHead(head);
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      runJobs();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, d.blockRoot]);
+      requests[1].resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(attributes).toHaveBeenCalledTimes(2);
+      expect(loggerStub.error).not.toHaveBeenCalled();
+    });
+
+    // The scheduled upgrade took from 8 s to 9 s
+    it.each([
+      {arrivalMs: 10_900, waitMs: 0, upgraded: true},
+      {arrivalMs: 11_100, waitMs: 0, upgraded: false},
+      {arrivalMs: 10_900, waitMs: 200, upgraded: false},
+    ])("only with time left for the upgrade: head at $arrivalMs ms, $waitMs ms in the queue", async (testCase) => {
+      const {
+        clockSlot,
+        heads: [a, b, c],
+        setHead,
+        queue,
+        requested,
+      } = await init();
+      await vi.advanceTimersByTimeAsync(testCase.arrivalMs - 9010);
+      queue.jobsBefore = new Promise((resolve) => setTimeout(resolve, testCase.waitMs));
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(testCase.waitMs + 10);
+      expect(requested()).toEqual(testCase.upgraded ? [a.blockRoot, b.blockRoot] : [a.blockRoot]);
+      if (!testCase.upgraded) {
+        // Heads that follow have even less time
+        setHead(c);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(requested()).toEqual([a.blockRoot]);
+      }
+      expect(chainStub.clock.currentSlot).toBe(clockSlot);
+      expect(loggerStub.error).not.toHaveBeenCalled();
+    });
+
+    it("only with the time of the scheduled upgrade left, not that of a faster late one", async () => {
+      const {
+        heads: [a, b, c],
+        setHead,
+        requests,
+        requested,
+      } = await init();
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      requests[1].resolve();
+      await vi.advanceTimersByTimeAsync(11_100 - 9020);
+      setHead(c);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot]);
+    });
+
+    it.each(["cached", "fails"] as const)("not if the scheduled run shows no upgrade time: %s", async (scheduled) => {
+      const {
+        heads: [a, b],
+        setHead,
+        requested,
+      } = await init({scheduled});
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot]);
+      expect(regenStub.getBlockSlotState).toHaveBeenLastCalledWith(
+        b,
+        expect.anything(),
+        expect.anything(),
+        expect.anything()
+      );
+    });
+
+    it("also if the engine call of the scheduled run failed", async () => {
+      const {
+        heads: [a, b],
+        setHead,
+        requested,
+      } = await init({engineFails: true});
+      expect(loggerStub.error).toHaveBeenCalledTimes(1);
+      setHead(b);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(requested()).toEqual([a.blockRoot, b.blockRoot]);
     });
 
     it("without payload attributes for a head that changed while its parent payload was read", async () => {

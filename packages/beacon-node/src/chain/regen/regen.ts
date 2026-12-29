@@ -370,6 +370,7 @@ export async function processSlotsToNearestCheckpoint(
       postSlot,
       caller: regenCaller,
     });
+    opts.beforeEpochTransition?.();
     // processSlots calls .clone() before mutating
     postState = postState.processSlots(nextEpochSlot, opts, {
       metrics: metrics?.stateTransition,

@@ -32,7 +32,7 @@ import {
   isStatePostGloas,
 } from "@lodestar/state-transition";
 import {Bytes32, RootHex, Slot, ValidatorIndex} from "@lodestar/types";
-import {Logger, fromHex, isErrorAborted, sleep, toHex} from "@lodestar/utils";
+import {ErrorAborted, Logger, fromHex, isErrorAborted, sleep, toHex} from "@lodestar/utils";
 import {GENESIS_SLOT} from "../constants/constants.js";
 import {BuilderStatus} from "../execution/builder/http.js";
 import {PayloadAttributes} from "../execution/index.js";
@@ -116,8 +116,11 @@ export class PrepareNextSlotScheduler {
   /** Slot a payload preparation is in flight for, a re-prepare requested meanwhile runs after it */
   private preparingSlot: Slot | null = null;
   private queuedReason: PreparePayloadReason | null = null;
-  /** The last slot before the Izar fork and the head of its last run. Dropping it ends the runs for late heads */
-  private lastHezeSlot: {slot: Slot; headRoot: RootHex | null} | null = null;
+  /**
+   * The last slot before the Izar fork, the head of its last run and how long the scheduled run took for the upgrade and
+   * the state root. Dropping it ends the runs for late heads
+   */
+  private lastHezeSlot: {slot: Slot; headRoot: RootHex | null; upgradeMs: number} | null = null;
 
   constructor(
     private readonly chain: IBeaconChain,
@@ -151,7 +154,7 @@ export class PrepareNextSlotScheduler {
     keepLastIzarUpgrade([clockEpoch, clockEpoch + 1].some((epoch) => isIzarUpgradeEpoch(this.config, epoch)));
     this.dropLastHezeSlot();
     if (isStartSlotOfEpoch(clockSlot + 1) && isIzarUpgradeEpoch(this.config, computeEpochAtSlot(clockSlot + 1))) {
-      this.lastHezeSlot = {slot: clockSlot, headRoot: null};
+      this.lastHezeSlot = {slot: clockSlot, headRoot: null, upgradeMs: Infinity};
       this.chain.emitter.on(routes.events.EventType.head, this.onHead);
     }
     await this.runForNextSlot(clockSlot, PreparePayloadReason.scheduled);
@@ -178,6 +181,18 @@ export class PrepareNextSlotScheduler {
         this.lastHezeSlot !== lastHezeSlot ||
         this.chain.forkChoice.getHead().blockRoot !== lastHezeSlot?.headRoot);
     const prepareSlot = clockSlot + 1;
+    let transitionStartMs = -Infinity;
+    // An upgrade cannot be stopped, and if its head is replaced the fork slot waits for it in vain. So the one of a late
+    // head only starts with as much time left as the scheduled one took, else the first Izar block runs it
+    const beforeEpochTransition = (): void => {
+      transitionStartMs = Date.now();
+      if (
+        reason === PreparePayloadReason.izarHead &&
+        (isObsolete() || -this.chain.clock.msFromSlot(prepareSlot) < (lastHezeSlot?.upgradeMs ?? Infinity))
+      ) {
+        throw new ErrorAborted("Izar upgrade of a late head");
+      }
+    };
     const prepareEpoch = computeEpochAtSlot(prepareSlot);
     const nextEpoch = computeEpochAtSlot(clockSlot) + 1;
     const isEpochTransition = prepareEpoch === nextEpoch;
@@ -267,7 +282,7 @@ export class PrepareNextSlotScheduler {
           preparedState = await this.chain.regen.getBlockSlotState(
             headBlock,
             prepareSlot,
-            {dontTransferCache: !isEpochTransition},
+            {dontTransferCache: !isEpochTransition, beforeEpochTransition},
             RegenCaller.precomputeEpoch
           );
           return preparedState.getBeaconProposer(prepareSlot);
@@ -332,9 +347,14 @@ export class PrepareNextSlotScheduler {
             updatedHead,
             prepareSlot,
             // only transfer cache if epoch transition because that's the state we will use to stateTransition() the 1st block of epoch
-            {dontTransferCache: !isEpochTransition},
+            {dontTransferCache: !isEpochTransition, beforeEpochTransition},
             updatedHead === headBlock ? RegenCaller.precomputeEpoch : RegenCaller.predictProposerHead
           );
+        }
+
+        // Before the engine call, whose failure must not stop the runs for late heads
+        if (lastHezeSlot !== null && reason === PreparePayloadReason.scheduled) {
+          lastHezeSlot.upgradeMs = Date.now() - transitionStartMs;
         }
 
         await this.preparePayload({
@@ -351,7 +371,11 @@ export class PrepareNextSlotScheduler {
           return;
         }
 
+        const hashStartMs = Date.now();
         this.computeStateHashTreeRoot(preparedState, isEpochTransition);
+        if (lastHezeSlot !== null && reason === PreparePayloadReason.scheduled) {
+          lastHezeSlot.upgradeMs += Date.now() - hashStartMs;
+        }
       } else {
         // Pre-bellatrix only reaches here at an epoch transition to precompute the next epoch state
         const preparedState = await this.chain.regen.getBlockSlotState(
@@ -469,7 +493,7 @@ export class PrepareNextSlotScheduler {
 
   /**
    * The Izar upgrade takes seconds and depends on the last block before it. If that block becomes the head after the
-   * scheduled run, prepare again on it instead of leaving the upgrade to the first Izar block.
+   * scheduled run, prepare again on it instead of leaving the upgrade to the first Izar block, if there is time left.
    */
   private onHead = (): void => {
     const last = this.lastHezeSlot;

@@ -1,4 +1,4 @@
-import {beforeEach, describe, expect, it} from "vitest";
+import {beforeEach, describe, expect, it, vi} from "vitest";
 import {createBeaconConfig} from "@lodestar/config";
 import {chainConfig as chainConfigDef} from "@lodestar/config/default";
 import {testLogger} from "@lodestar/logger/test-utils";
@@ -117,6 +117,35 @@ describe("regen", () => {
       // even through there are 3 epochs in memory, no state is pruned/persisted
       // it'll do it at the last 1/3 slot of epoch 22
       expect(fileApisBuffer.size).toEqual(0);
+    });
+
+    it("should ask before each epoch transition and give up if told so", async () => {
+      const modules = {
+        config,
+        checkpointStateCache: cache,
+        shufflingCache: null,
+        metrics: null,
+        validatorMonitor: null,
+        emitter: null,
+        logger: null,
+      };
+      const statesBefore = cache.dumpSummary().length;
+      let calls = 0;
+      const beforeEpochTransition = (): void => {
+        if (++calls === 2) throw Error("not enough time");
+      };
+      const processSlots = vi.spyOn(BeaconStateView.prototype, "processSlots");
+      await expect(
+        processSlotsToNearestCheckpoint(modules, states["cp0b"], startSlotEpoch22, RegenCaller.precomputeEpoch, {
+          dontTransferCache: true,
+          beforeEpochTransition,
+        })
+      ).rejects.toThrow("not enough time");
+      expect(calls).toBe(2);
+      expect(processSlots.mock.calls.map(([slot]) => slot)).toEqual([startSlotEpoch21]);
+      processSlots.mockRestore();
+      // Only the state of the first of the two transitions
+      expect(cache.dumpSummary().length).toBe(statesBefore + 1);
     });
 
     it("should cache the shufflings before emitting the checkpoint", async () => {
