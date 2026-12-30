@@ -1,4 +1,4 @@
-import {ForkName, ForkPostGloas, NUMBER_OF_COLUMNS, isForkPostGloas} from "@lodestar/params";
+import {ForkName, ForkPostGloas, isForkPostGloas} from "@lodestar/params";
 import {
   ColumnIndex,
   RootHex,
@@ -241,10 +241,8 @@ export class PayloadEnvelopeInput {
     const hasAllData =
       // already hasAllData
       this.state.hasAllData ||
-      // has all sampled columns
-      sampledColumns.length === this.sampledColumns.length ||
-      // has enough columns to reconstruct the rest
-      this.columnsCache.size >= NUMBER_OF_COLUMNS / 2;
+      // has all sampled columns, half of them are not enough because nothing rebuilds the rest
+      sampledColumns.length === this.sampledColumns.length;
 
     const hasComputedAllData =
       // has all sampled columns
@@ -254,8 +252,7 @@ export class PayloadEnvelopeInput {
       return true;
     }
 
-    // Resolve allDataPromise on the first transition to hasAllData (either sampled-complete or
-    // reconstruction-threshold branch). Guarded so it fires exactly once.
+    // Resolve allDataPromise on the first transition to hasAllData. Guarded so it fires exactly once.
     if (!this.state.hasAllData && hasAllData) {
       this.allDataPromise.resolve(sampledColumns);
     }

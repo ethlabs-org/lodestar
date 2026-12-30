@@ -4,7 +4,7 @@ import {routes} from "@lodestar/api";
 import {BeaconConfig, createBeaconConfig} from "@lodestar/config";
 import {config as defaultConfig} from "@lodestar/config/default";
 import {testLogger} from "@lodestar/logger/test-utils";
-import {ForkName} from "@lodestar/params";
+import {ForkName, NUMBER_OF_COLUMNS} from "@lodestar/params";
 import {RootHex, SignedBeaconBlock, gloas, ssz, sszTypesFor} from "@lodestar/types";
 import {defer, toRootHex} from "@lodestar/utils";
 import {BlockInputNoData, BlockInputPreData} from "../../../../src/chain/blocks/blockInput/blockInput.js";
@@ -80,7 +80,7 @@ describe.each([ForkName.gloas, ForkName.heze] as const)("incomplete payload goss
     vi.useRealTimers();
   });
 
-  function setup(blobCount = 1, gasLimit = 0n, parentGasLimit = 0) {
+  function setup(blobCount = 1, gasLimit = 0n, parentGasLimit = 0, sampledColumns = [0, 1]) {
     const config = createBeaconConfig(
       {
         ...defaultConfig,
@@ -109,8 +109,8 @@ describe.each([ForkName.gloas, ForkName.heze] as const)("incomplete payload goss
       block,
       blockRootHex: toRootHex(blockRoot),
       forkName: fork,
-      sampledColumns: [0, 1],
-      custodyColumns: [0, 1],
+      sampledColumns,
+      custodyColumns: sampledColumns,
       daOutOfRange: false,
       source: PayloadEnvelopeInputSource.gossip,
       seenTimestampSec: Date.now() / 1000,
@@ -295,6 +295,19 @@ describe.each([ForkName.gloas, ForkName.heze] as const)("incomplete payload goss
     }
     await vi.advanceTimersByTimeAsync(config.getPayloadDueMs(fork));
     expect(onIncomplete).toHaveBeenCalledOnce();
+  });
+
+  it("does not rebuild columns once a node with full custody has half of them", async () => {
+    const allColumns = Array.from({length: NUMBER_OF_COLUMNS}, (_, i) => i);
+    const {chain, payloadInput, sendColumn} = setup(1, 0n, 0, allColumns);
+    for (const index of allColumns.slice(1)) {
+      await sendColumn(index);
+    }
+    expect(chain.columnReconstructionTracker.triggerColumnReconstruction).not.toHaveBeenCalled();
+    expect(payloadInput.hasAllData()).toBe(false);
+
+    await sendColumn(0);
+    expect(payloadInput.hasAllData()).toBe(true);
   });
 
   it("does not emit if gossip completes the payload before the deadline", async () => {

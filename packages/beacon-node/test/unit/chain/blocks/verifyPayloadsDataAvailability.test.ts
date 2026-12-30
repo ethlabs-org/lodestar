@@ -122,25 +122,36 @@ describe("verifyPayloadsDataAvailability", () => {
     expect(dataAvailabilityStatuses).toEqual([DataAvailabilityStatus.Available]);
   });
 
-  it("resolves when reconstruction threshold (>= NUMBER_OF_COLUMNS/2) is hit without any sampled column", async () => {
-    const sampled = [0, 1, 2, 3];
+  it("waits for the last sampled column of a node with full custody", async () => {
+    const sampled = Array.from({length: NUMBER_OF_COLUMNS}, (_, i) => i);
     const {payloadInput} = buildPayloadEnvelopeInput({blobCount: 1, sampledColumns: sampled});
+    let resolved = false;
+    const verifyPromise = verifyPayloadsDataAvailability(config, [payloadInput], new AbortController().signal).then(
+      (result) => {
+        resolved = true;
+        return result;
+      }
+    );
 
-    // Add NUMBER_OF_COLUMNS/2 non-sampled columns — none match sampled, but reconstruction is guaranteed
-    for (let i = 10; i < 10 + NUMBER_OF_COLUMNS / 2; i++) {
+    const lastColumn = 5;
+    for (const index of sampled.filter((index) => index !== lastColumn)) {
       payloadInput.addColumn({
-        columnSidecar: buildColumnSidecar(i),
+        columnSidecar: buildColumnSidecar(index),
         source: PayloadEnvelopeInputSource.gossip,
         seenTimestampSec: Date.now() / 1000,
       });
     }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(payloadInput.hasAllData()).toBe(false);
+    expect(payloadInput.getMissingSampledColumnMeta().missing).toEqual([lastColumn]);
+    expect(resolved).toBe(false);
 
-    expect(payloadInput.hasAllData()).toBe(true);
-    expect(payloadInput.hasComputedAllData()).toBe(false);
-
-    const controller = new AbortController();
-    const {dataAvailabilityStatuses} = await verifyPayloadsDataAvailability(config, [payloadInput], controller.signal);
-    expect(dataAvailabilityStatuses).toEqual([DataAvailabilityStatus.Available]);
+    payloadInput.addColumn({
+      columnSidecar: buildColumnSidecar(lastColumn),
+      source: PayloadEnvelopeInputSource.byRoot,
+      seenTimestampSec: Date.now() / 1000,
+    });
+    expect((await verifyPromise).dataAvailabilityStatuses).toEqual([DataAvailabilityStatus.Available]);
   });
 
   describe("rejects after one slot when columns never arrive", () => {
@@ -306,48 +317,5 @@ describe("PayloadEnvelopeInput.waitForEnvelopeAndAllData", () => {
     const waitPromise = payloadInput.waitForEnvelopeAndAllData(60_000, controller.signal);
     controller.abort();
     await expect(waitPromise).rejects.toThrow();
-  });
-});
-
-describe("PayloadEnvelopeInput.waitForAllData", () => {
-  it("resolves on reconstruction threshold without resolving waitForComputedAllData", async () => {
-    const sampled = [0, 1, 2, 3];
-    const {payloadInput} = buildPayloadEnvelopeInput({blobCount: 1, sampledColumns: sampled});
-
-    let allDataResolved = false;
-    let computedAllDataResolved = false;
-    const controller = new AbortController();
-    payloadInput.waitForAllData(60_000, controller.signal).then(
-      () => {
-        allDataResolved = true;
-      },
-      () => {
-        /* ignore abort */
-      }
-    );
-    payloadInput.waitForComputedAllData(60_000, controller.signal).then(
-      () => {
-        computedAllDataResolved = true;
-      },
-      () => {
-        /* ignore abort */
-      }
-    );
-
-    for (let i = 10; i < 10 + NUMBER_OF_COLUMNS / 2; i++) {
-      payloadInput.addColumn({
-        columnSidecar: buildColumnSidecar(i),
-        source: PayloadEnvelopeInputSource.gossip,
-        seenTimestampSec: Date.now() / 1000,
-      });
-    }
-
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(allDataResolved).toBe(true);
-    expect(computedAllDataResolved).toBe(false);
-
-    controller.abort();
-    // Let the aborted computedAllData promise settle before the test exits
-    await new Promise((resolve) => setTimeout(resolve, 5));
   });
 });

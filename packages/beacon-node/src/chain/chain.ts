@@ -1224,17 +1224,6 @@ export class BeaconChain implements IBeaconChain {
       // After gloas, columns are tracked in PayloadEnvelopeInput
       const payloadInput = this.seenPayloadEnvelopeInputCache.get(blockRootHex);
       if (payloadInput) {
-        // Available with half the columns, peers that saw it attested expect the reconstructed rest
-        if (
-          !payloadInput.hasComputedAllData() &&
-          payloadInput.hasAllData() &&
-          indices.some((index) => !payloadInput.hasColumn(index))
-        ) {
-          this.columnReconstructionTracker.triggerColumnReconstruction(payloadInput);
-          await payloadInput
-            .waitForComputedAllData(this.config.getSlotComponentDurationMs(fork, RECONSTRUCTED_COLUMNS_WAIT_BPS))
-            .catch(() => this.logger.debug("Columns not reconstructed in time", {slot: blockSlot, root: blockRootHex}));
-        }
         for (let i = 0; i < indices.length; i++) {
           const index = indices[i];
           const sidecar = payloadInput.getColumn(index);
