@@ -1,8 +1,9 @@
 import {beforeEach, describe, expect, it, vi} from "vitest";
 import {createChainForkConfig, defaultChainConfig} from "@lodestar/config";
 import {ExecutionStatus, PayloadStatus, ProtoBlock} from "@lodestar/fork-choice";
-import {SLOTS_PER_EPOCH} from "@lodestar/params";
+import {ForkName, NUMBER_OF_COLUMNS, SLOTS_PER_EPOCH} from "@lodestar/params";
 import {DataAvailabilityStatus, IBeaconStateView} from "@lodestar/state-transition";
+import {ssz} from "@lodestar/types";
 import {toRootHex} from "@lodestar/utils";
 import {getValidatorApi} from "../../../../../src/api/impl/validator/index.js";
 import {defaultApiOptions} from "../../../../../src/api/options.js";
@@ -217,6 +218,56 @@ describe("api - validator - produceAttestationData", () => {
       expect(res.data.slot).toBe(0);
       expect(res.data.payloadPresent).toBe(true);
       expect(res.data.blobDataAvailable).toBe(true);
+    });
+
+    it("Should vote that the data is available only with every column of a node with full custody", async () => {
+      const gloasConfig = createChainForkConfig({
+        ...defaultChainConfig,
+        ALTAIR_FORK_EPOCH: 0,
+        BELLATRIX_FORK_EPOCH: 0,
+        CAPELLA_FORK_EPOCH: 0,
+        DENEB_FORK_EPOCH: 0,
+        ELECTRA_FORK_EPOCH: 0,
+        FULU_FORK_EPOCH: 0,
+        GLOAS_FORK_EPOCH: 0,
+      });
+      modules = getApiTestModules({config: gloasConfig});
+      modules.config = gloasConfig;
+      api = getValidatorApi(defaultApiOptions, modules);
+
+      const block = ssz.gloas.SignedBeaconBlock.defaultValue();
+      block.message.body.signedExecutionPayloadBid.message.blobKzgCommitments = [new Uint8Array(48)];
+      const allColumns = Array.from({length: NUMBER_OF_COLUMNS}, (_, i) => i);
+      const payloadInput = PayloadEnvelopeInput.createFromBlock({
+        block,
+        blockRootHex: ZERO_HASH_HEX,
+        forkName: ForkName.gloas,
+        sampledColumns: allColumns,
+        custodyColumns: allColumns,
+        daOutOfRange: false,
+        source: PayloadEnvelopeInputSource.gossip,
+        seenTimestampSec: 0,
+      });
+      function addColumn(index: number): void {
+        const columnSidecar = ssz.gloas.DataColumnSidecar.defaultValue();
+        columnSidecar.index = index;
+        payloadInput.addColumn({columnSidecar, source: PayloadEnvelopeInputSource.gossip, seenTimestampSec: 0});
+      }
+      async function votesDataAvailable(): Promise<boolean> {
+        const {data} = await api.producePayloadAttestationData({slot: 0});
+        if (data === undefined || data instanceof Uint8Array) {
+          throw Error("Expected payload attestation data object");
+        }
+        return data.blobDataAvailable;
+      }
+
+      modules.forkChoice.getCanonicalBlockAtSlot.mockReturnValue({slot: 0, blockRoot: ZERO_HASH_HEX} as ProtoBlock);
+      vi.mocked(modules.chain.seenPayloadEnvelopeInputCache.get).mockReturnValue(payloadInput);
+
+      for (const index of allColumns.slice(1)) addColumn(index);
+      expect(await votesDataAvailable()).toBe(false);
+      addColumn(0);
+      expect(await votesDataAvailable()).toBe(true);
     });
 
     it("Should return no data when no canonical block has been seen for the assigned slot", async () => {

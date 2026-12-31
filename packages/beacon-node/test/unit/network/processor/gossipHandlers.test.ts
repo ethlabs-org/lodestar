@@ -12,6 +12,7 @@ import {BlockInputSource} from "../../../../src/chain/blocks/blockInput/types.js
 import {PayloadError, PayloadErrorCode, PayloadErrorType} from "../../../../src/chain/blocks/importExecutionPayload.js";
 import {PayloadEnvelopeInput} from "../../../../src/chain/blocks/payloadEnvelopeInput/payloadEnvelopeInput.js";
 import {PayloadEnvelopeInputSource} from "../../../../src/chain/blocks/payloadEnvelopeInput/types.js";
+import {ColumnReconstructionTracker} from "../../../../src/chain/ColumnReconstructionTracker.js";
 import {BlockError, BlockErrorCode} from "../../../../src/chain/errors/blockError.js";
 import {
   BlockGossipError,
@@ -36,7 +37,7 @@ import {GossipType, SequentialGossipHandler} from "../../../../src/network/gossi
 import {PeerAction} from "../../../../src/network/peers/index.js";
 import {AggregatorTracker} from "../../../../src/network/processor/aggregatorTracker.js";
 import {getGossipHandlers} from "../../../../src/network/processor/gossipHandlers.js";
-import {CustodyConfig} from "../../../../src/util/dataColumns.js";
+import {CustodyConfig, recoverDataColumnSidecars} from "../../../../src/util/dataColumns.js";
 import {PeerIdStr} from "../../../../src/util/peerId.js";
 import {ClockStopped} from "../../../mocks/clock.js";
 
@@ -68,6 +69,11 @@ vi.mock("../../../../src/chain/validation/dataColumnSidecar.js", async (importAc
   validateGossipGloasDataColumnSidecar: vi.fn().mockResolvedValue(undefined),
   validateGossipFuluDataColumnSidecar: vi.fn().mockResolvedValue(undefined),
 }));
+
+vi.mock("../../../../src/util/dataColumns.js", async (importActual) => {
+  const mod = await importActual<typeof import("../../../../src/util/dataColumns.js")>();
+  return {...mod, recoverDataColumnSidecars: vi.fn(mod.recoverDataColumnSidecars)};
+});
 
 describe.each([ForkName.gloas, ForkName.heze] as const)("incomplete payload gossip %s", (fork) => {
   const forkTypes = sszTypesFor(fork);
@@ -136,7 +142,14 @@ describe.each([ForkName.gloas, ForkName.heze] as const)("incomplete payload goss
           .mockReturnValue({executionPayloadBlockHash: "0x", executionPayloadGasLimit: parentGasLimit}),
       },
       serializedCache: {set: vi.fn()},
-      columnReconstructionTracker: {triggerColumnReconstruction: vi.fn()},
+      columnReconstructionTracker: new ColumnReconstructionTracker({
+        logger,
+        emitter,
+        seenDataColumnSidecars: new SeenDataColumnSidecars(),
+        metrics: null,
+        config,
+        signal: new AbortController().signal,
+      }),
     } as unknown as IBeaconChain;
     const handlers = getGossipHandlers(
       {
@@ -299,11 +312,18 @@ describe.each([ForkName.gloas, ForkName.heze] as const)("incomplete payload goss
 
   it("does not rebuild columns once a node with full custody has half of them", async () => {
     const allColumns = Array.from({length: NUMBER_OF_COLUMNS}, (_, i) => i);
-    const {chain, payloadInput, sendColumn} = setup(1, 0n, 0, allColumns);
+    const {config, emitter, payloadInput, sendColumn} = setup(1, 0n, 0, allColumns);
+    const onPublish = vi.fn();
+    emitter.on(ChainEvent.publishDataColumns, onPublish);
+    vi.mocked(recoverDataColumnSidecars).mockClear();
     for (const index of allColumns.slice(1)) {
       await sendColumn(index);
     }
-    expect(chain.columnReconstructionTracker.triggerColumnReconstruction).not.toHaveBeenCalled();
+    // Longer than the delay before a rebuild
+    await vi.advanceTimersByTimeAsync(config.getSlotDurationMs(fork));
+    expect(recoverDataColumnSidecars).not.toHaveBeenCalled();
+    expect(onPublish).not.toHaveBeenCalled();
+    expect(payloadInput.getMissingSampledColumnMeta().missing).toEqual([0]);
     expect(payloadInput.hasAllData()).toBe(false);
 
     await sendColumn(0);
@@ -478,6 +498,31 @@ describe("fulu data column sidecar gossip", () => {
 
     return {chain, sendColumn};
   }
+
+  it("still rebuilds the other columns once half of them have arrived", async () => {
+    const {chain, sendColumn} = setup();
+    const triggerColumnReconstruction = vi.fn();
+    const blockInput = {
+      columnCount: NUMBER_OF_COLUMNS / 2 - 1,
+      getLogMeta: () => ({}),
+      hasComputedAllData: () => false,
+      hasBlockAndAllData: () => true,
+    };
+    Object.assign(chain, {
+      serializedCache: {set: vi.fn()},
+      getBlobsTracker: {triggerGetBlobs: vi.fn()},
+      columnReconstructionTracker: {triggerColumnReconstruction},
+    });
+    vi.mocked(chain.seenBlockInputCache.getByColumn).mockReturnValue(blockInput as never);
+
+    await sendColumn(1, 0);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(triggerColumnReconstruction).not.toHaveBeenCalled();
+
+    blockInput.columnCount++;
+    await sendColumn(1, 1);
+    await vi.waitFor(() => expect(triggerColumnReconstruction).toHaveBeenCalledExactlyOnceWith(blockInput));
+  });
 
   it("ignores a sidecar of another block with the same slot, proposer and column index", async () => {
     const {sendColumn} = setup();

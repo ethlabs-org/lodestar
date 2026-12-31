@@ -9,6 +9,7 @@ import {pubkeyCache} from "@lodestar/native/pubkeys";
 import {ForkName, NUMBER_OF_COLUMNS, SLOTS_PER_EPOCH} from "@lodestar/params";
 import {RequestError, RequestErrorCode} from "@lodestar/reqresp";
 import {
+  DataAvailabilityStatus,
   computeEpochAtSlot,
   computeStartSlotAtEpoch,
   getBlockProposerSignatureSet,
@@ -23,10 +24,17 @@ import {
   isBlockInputColumns,
 } from "../../../src/chain/blocks/blockInput/blockInput.js";
 import {BlockInputSource, DAType, IBlockInput} from "../../../src/chain/blocks/blockInput/types.js";
-import {PayloadError, PayloadErrorCode, PayloadErrorType} from "../../../src/chain/blocks/importExecutionPayload.js";
+import {
+  PayloadError,
+  PayloadErrorCode,
+  PayloadErrorType,
+  importExecutionPayload,
+} from "../../../src/chain/blocks/importExecutionPayload.js";
 import {PayloadEnvelopeInput} from "../../../src/chain/blocks/payloadEnvelopeInput/payloadEnvelopeInput.js";
 import {PayloadEnvelopeInputSource} from "../../../src/chain/blocks/payloadEnvelopeInput/types.js";
+import {PayloadEnvelopeProcessor} from "../../../src/chain/blocks/payloadEnvelopeProcessor.js";
 import {BlsSingleThreadVerifier} from "../../../src/chain/bls/singleThread.js";
+import type {BeaconChain} from "../../../src/chain/chain.js";
 import {BlockError, BlockErrorCode} from "../../../src/chain/errors/blockError.js";
 import {
   DataColumnSidecarErrorCode,
@@ -68,6 +76,11 @@ import {getRandPeerIdStr, getRandPeerSyncMeta} from "../../utils/peer.js";
 for (let i = 0; i < 2; i++) {
   pubkeyCache.append(i, interopSecretKey(i).toPublicKey().toBytes());
 }
+
+vi.mock("../../../src/chain/blocks/importExecutionPayload.js", async (importActual) => ({
+  ...(await importActual<typeof import("../../../src/chain/blocks/importExecutionPayload.js")>()),
+  importExecutionPayload: vi.fn().mockResolvedValue(undefined),
+}));
 
 vi.mock("../../../src/chain/validation/executionPayloadEnvelope.js", () => ({
   validateGossipExecutionPayloadEnvelope: vi.fn().mockResolvedValue(undefined),
@@ -3499,6 +3512,105 @@ describe("UnknownBlockSync", () => {
       expect(processExecutionPayload).toHaveBeenCalledWith(payloadInput);
       expect(payloadInput.hasPayloadEnvelope()).toBe(true);
       expect(payloadInput.hasAllData()).toBe(true);
+    });
+
+    describe("missing columns of a node with full custody", () => {
+      const allColumns = Array.from({length: NUMBER_OF_COLUMNS}, (_, i) => i);
+      const payloadDueMs = gloasConfig.getPayloadDueMs(ForkName.gloas);
+      const slotMs = gloasConfig.getSlotDurationMs(ForkName.gloas);
+
+      // The payload of the slot's head block, its import waits for the columns that gossip did not bring
+      async function setup(missing: number[]) {
+        const peers = [await getRandPeerIdStr(), await getRandPeerIdStr()];
+        const {blockRootHex, payloadInput, envelope, columnSidecars} = buildPayloadFixture({
+          blobCount: 1,
+          sampledColumns: allColumns,
+          slot: 1,
+        });
+        payloadInput.addPayloadEnvelope({envelope, source: PayloadEnvelopeInputSource.gossip, seenTimestampSec: 0});
+        for (const columnSidecar of columnSidecars.filter(({index}) => !missing.includes(index))) {
+          payloadInput.addColumn({columnSidecar, source: PayloadEnvelopeInputSource.gossip, seenTimestampSec: 0});
+        }
+        vi.mocked(importExecutionPayload).mockReset().mockResolvedValue(undefined);
+        const processor = new PayloadEnvelopeProcessor(
+          {config: gloasConfig, clTelemetry: null} as unknown as BeaconChain,
+          null,
+          new AbortController().signal
+        );
+        const gossipImport = processor.processPayloadEnvelopeJob(payloadInput).then(
+          () => null,
+          (e) => e
+        );
+
+        const requestedColumns: number[] = [];
+        const sendDataColumnSidecarsByRoot = vi.fn(async (_peer: string, [{columns}]: {columns: number[]}[]) => {
+          requestedColumns.push(...columns);
+          return columns.map((index) => columnSidecars[index]);
+        });
+        const {chain} = setupPayloadSyncTest({
+          chainOverrides: {processExecutionPayload: (input) => processor.processPayloadEnvelopeJob(input)},
+          custodyConfig: {
+            sampledColumns: allColumns,
+            sampleGroups: allColumns.map((i) => [i]),
+          } as unknown as CustodyConfig,
+          networkOverrides: {sendDataColumnSidecarsByRoot: sendDataColumnSidecarsByRoot as never},
+          peers: peers.map((peerId, i) => ({peerId, custodyColumns: allColumns.filter((index) => index % 2 === i)})),
+        });
+        vi.mocked(chain.seenPayloadEnvelopeInputCache.getOrReload).mockResolvedValue(payloadInput);
+        vi.mocked(chain.forkChoice.hasBlockHex).mockReturnValue(true);
+        vi.mocked(chain.forkChoice.getHead).mockReturnValue({slot: 1, blockRoot: blockRootHex} as ProtoBlock);
+
+        function startSlot(slot: number): void {
+          (chain.clock as ClockStopped).setSlot(slot);
+          (chain.clock as ClockStopped).emit(ClockEvent.slot, slot);
+        }
+        return {gossipImport, payloadInput, requestedColumns, sendDataColumnSidecarsByRoot, startSlot};
+      }
+
+      it.each([{count: 1}, {count: NUMBER_OF_COLUMNS / 2}])(
+        "requests $count missing at PAYLOAD_DUE and imports the payload once",
+        async ({count}) => {
+          const missing = allColumns.slice(-count);
+          const {gossipImport, payloadInput, requestedColumns, startSlot} = await setup(missing);
+
+          startSlot(1);
+          await vi.advanceTimersByTimeAsync(payloadDueMs - 100);
+          expect(requestedColumns).toEqual([]);
+          expect(importExecutionPayload).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(PAYLOAD_POLL_INTERVAL_MS);
+          expect(requestedColumns.sort((a, b) => a - b)).toEqual(missing);
+          expect(await gossipImport).toBeNull();
+          expect(importExecutionPayload).toHaveBeenCalledExactlyOnceWith(
+            payloadInput,
+            DataAvailabilityStatus.Available,
+            {}
+          );
+          service.close();
+        }
+      );
+
+      it("imports the payload if the last column comes after its first import has given up", async () => {
+        const {gossipImport, payloadInput, sendDataColumnSidecarsByRoot, startSlot} = await setup([5]);
+        const serve = sendDataColumnSidecarsByRoot.getMockImplementation();
+        sendDataColumnSidecarsByRoot.mockRejectedValue(new Error("TEST_NOT_AVAILABLE"));
+
+        startSlot(1);
+        await vi.advanceTimersByTimeAsync(slotMs);
+        expect(await gossipImport).toMatchObject({type: {code: PayloadErrorCode.DATA_UNAVAILABLE}});
+        expect(sendDataColumnSidecarsByRoot).toHaveBeenCalled();
+        expect(importExecutionPayload).not.toHaveBeenCalled();
+
+        if (serve) sendDataColumnSidecarsByRoot.mockImplementation(serve);
+        startSlot(2);
+        await vi.advanceTimersByTimeAsync(payloadDueMs + PAYLOAD_POLL_INTERVAL_MS);
+        expect(importExecutionPayload).toHaveBeenCalledExactlyOnceWith(
+          payloadInput,
+          DataAvailabilityStatus.Available,
+          {}
+        );
+        service.close();
+      });
     });
 
     it("downloads the block immediately after fetching an envelope for an unknown root", async () => {

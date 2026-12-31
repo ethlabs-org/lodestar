@@ -5,6 +5,10 @@ import {ForkName, NUMBER_OF_COLUMNS} from "@lodestar/params";
 import {ssz} from "@lodestar/types";
 import {BlockInputColumns} from "../../../src/chain/blocks/blockInput/blockInput.js";
 import {BlockInputSource} from "../../../src/chain/blocks/blockInput/types.js";
+import {
+  PayloadEnvelopeInput,
+  PayloadEnvelopeInputSource,
+} from "../../../src/chain/blocks/payloadEnvelopeInput/index.js";
 import {RECONSTRUCTED_COLUMNS_WAIT_BPS} from "../../../src/chain/ColumnReconstructionTracker.js";
 import {BeaconChain} from "../../../src/chain/chain.js";
 import {getMockedLogger} from "../../mocks/loggerMock.js";
@@ -98,6 +102,40 @@ describe("BeaconChain.getSerializedDataColumnSidecars", () => {
 
     expect(triggerColumnReconstruction).toHaveBeenCalledOnce();
     expect(await response).toEqual([expect.any(Uint8Array), undefined]);
+  });
+
+  it("does not rebuild a missing column of a gloas payload for a peer", async () => {
+    const block = ssz.gloas.SignedBeaconBlock.defaultValue();
+    block.message.slot = slot;
+    block.message.body.signedExecutionPayloadBid.message.blobKzgCommitments = [new Uint8Array(48)];
+    const payloadInput = PayloadEnvelopeInput.createFromBlock({
+      block,
+      blockRootHex,
+      forkName: ForkName.gloas,
+      sampledColumns: allColumns,
+      custodyColumns: allColumns,
+      daOutOfRange: false,
+      source: PayloadEnvelopeInputSource.gossip,
+      seenTimestampSec: 0,
+    });
+    for (const index of allColumns.slice(0, -1)) {
+      const columnSidecar = ssz.gloas.DataColumnSidecar.defaultValue();
+      columnSidecar.index = index;
+      payloadInput.addColumn({columnSidecar, source: PayloadEnvelopeInputSource.gossip, seenTimestampSec: 0});
+    }
+    const {chain, triggerColumnReconstruction} = getChain(getBlockInput(0), {reconstructs: false});
+    Object.assign(chain, {
+      config: createChainForkConfig({...chainConfig, FULU_FORK_EPOCH: 0, GLOAS_FORK_EPOCH: 0}),
+      seenPayloadEnvelopeInputCache: {get: () => payloadInput},
+    });
+
+    const response = await BeaconChain.prototype.getSerializedDataColumnSidecars.call(chain, slot, blockRootHex, [
+      0,
+      NUMBER_OF_COLUMNS - 1,
+    ]);
+
+    expect(triggerColumnReconstruction).not.toHaveBeenCalled();
+    expect(response).toEqual([expect.any(Uint8Array), undefined]);
   });
 
   it.each([
